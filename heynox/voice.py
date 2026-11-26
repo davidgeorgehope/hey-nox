@@ -30,6 +30,8 @@ REPO = Path(__file__).resolve().parents[1]
 CONFIG = Path(os.environ.get("HEYNOX_CONFIG", Path.home() / ".config/hey-nox"))
 LOCAL_SKILLS = Path(os.environ.get("HEYNOX_SKILLS", CONFIG / "skills"))
 LOG = Path(os.environ.get("HEYNOX_LOG", Path.home() / "Library/Logs/hey-nox.log"))
+OUTBOX = Path(os.environ.get("HEYNOX_OUTBOX", CONFIG / "outbox"))  # finished background jobs waiting to be spoken
+JOBS = Path(os.environ.get("HEYNOX_JOBS", CONFIG / "jobs"))  # queued / running background jobs
 
 
 def env(name: str, default: str) -> str:
@@ -92,7 +94,7 @@ Ignore TV audio, background chatter and fragments that are not addressed to you;
 # Tools
 For anything in the house or on this computer, use a skill first. Available skills:
 {library.catalog() or '- (none yet)'}
-Call run_skill with the skill name and args, using only the argument values the skill lists. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work, call ask_grok with the full request in plain self-contained words; it is slow, so first say a two- or three-word heads-up like "On it." If ask_grok says it is still working, tell the user the answer will be announced and end the conversation.
+Call run_skill with the skill name and args, using only the argument values the skill lists. For skills that start media (like youtube_play) say a two-word heads-up such as "On it." first, since they take a few seconds. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work that no skill covers, call ask_grok straight away with the full request in plain self-contained words. Don't say anything before calling it: ask_grok returns at once, queues the work in the background, and tells you the exact words to say. The answer is announced out loud later, when the job is done, so after that one sentence call end_conversation.
 
 # Waking
 The conversation starts when someone says "hey Nox", and that phrase is the start of the audio you hear, often followed straight away by the request. Answer the request. If they only said your name, reply "Yes?" and nothing more.
@@ -114,7 +116,7 @@ TOOLS = [
          "args": {"type": "object", "description": "Skill arguments by name, if any."}},
          "required": ["name"]}},
     {"type": "function", "name": "ask_grok",
-     "description": "Hand a task no skill covers to the Grok agent on this computer. Returns its spoken answer.",
+     "description": "Queue a task no skill covers for the Grok agent on this computer. Returns immediately; the result is announced out loud when it finishes.",
      "parameters": {"type": "object", "properties": {
          "request": {"type": "string", "description": "The full request, self-contained."}},
          "required": ["request"]}},
@@ -262,7 +264,8 @@ class Session:
                 result = await asyncio.to_thread(self.library.run, str(args.get("name", "")), args.get("args") or {})
             elif name == "ask_grok":
                 result = await ask_grok(str(args.get("request", "")), self.library,
-                                        skills_dir=LOCAL_SKILLS, cwd=Path(env("HEYNOX_GROK_CWD", str(Path.home()))), log=log)
+                                        skills_dir=LOCAL_SKILLS, cwd=Path(env("HEYNOX_GROK_CWD", str(Path.home()))),
+                                        jobs=JOBS, log=log)
             else:
                 result = SkillResult(False, f"Unknown tool {name}.")
         except Exception as exc:  # a broken skill must not kill the conversation
@@ -276,6 +279,8 @@ class Session:
             await self.audio.drained.wait()
             self.response_active = True  # until response.done; keeps the idle timer off
             await self.send({"type": "response.create"})
+            if result.queued:
+                self.ending = True  # say the heads-up, then hand the mic back to the wake word
         finally:
             self.tools_in_flight -= 1
 
@@ -318,7 +323,24 @@ class Session:
         self.finish("socket closed")
 
 
-async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool = False) -> int:
+def announcement(files: list[Path]) -> str:
+    """The note that makes Nox speak first: finished background jobs and what they found."""
+    items = []
+    for f in files:
+        try:
+            job = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        status = "finished" if job.get("ok") else "failed"
+        items.append(f"- You were asked: {job.get('request', '')[:300]}\n  Job {status} after "
+                     f"{job.get('duration_s', '?')}s. Result: {str(job.get('text', ''))[:1500]}")
+    return ("[Background update, not spoken by the user.] Work you queued earlier is done:\n" + "\n".join(items) +
+            "\nTell the user now, in one or two short spoken sentences per job, starting with a natural lead-in "
+            "like \"Okay, about that...\". Then call end_conversation in the same response, unless you need an answer.")
+
+
+async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool = False,
+              announce: list[Path] | None = None) -> int:
     t0 = time.time()
     preroll = Preroll(keep_live=sim is not None) if preroll_stdin else None
     library = Library([REPO / "skills", LOCAL_SKILLS])
@@ -327,7 +349,7 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
         os.environ["HEYNOX_SILENT"] = "1"
         audio = SimulatedAudio(sim, sim_out or Path("/tmp/hey-nox-sim.wav"), log=log, live=preroll.live if preroll else None)
     else:
-        if os.environ.get("HEYNOX_SILENT") != "1" and not preroll:
+        if os.environ.get("HEYNOX_SILENT") != "1" and not preroll and not announce:
             cue(ACK, 0.6)
         audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
                             voice_processing=env("HEYNOX_VP", "0") == "1", log=log)
@@ -344,6 +366,14 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             await session.send_preroll(preroll.take())
         log(f"session up in {time.time() - t0:.2f}s model={MODEL} voice={VOICE} skills={len(library.skills)} "
             f"aec={getattr(audio, 'vp_active', False)} barge_in={BARGE_IN}")
+        if announce:
+            session.deadline = time.time() + 30
+            await session.send({"type": "conversation.item.create", "item": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": announcement(announce)}]}})
+            session.response_active = True
+            await session.send({"type": "response.create"})
+            log(f"announcing {len(announce)} finished job(s) by voice")
         tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
         await session.done.wait()
     finally:
@@ -371,13 +401,15 @@ def main() -> int:
     p.add_argument("--once", action="store_true", help="(accepted for wake-listener compatibility)")
     p.add_argument("--preroll-stdin", action="store_true",
                    help="start with the wake phrase audio the wake detector writes on stdin")
+    p.add_argument("--announce", nargs="+", type=Path, metavar="FILE",
+                   help="speak these finished background jobs (outbox files) first, then listen briefly")
     p.add_argument("--no-mic", action="store_true", help="simulated mic with no utterances (tests)")
     a = p.parse_args()
     try:
-        return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin))
+        return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin, a.announce))
     except Exception as exc:
         log(f"fatal: {exc!r}")
-        if a.simulate is None and not a.no_mic and os.environ.get("HEYNOX_SILENT") != "1":
+        if a.simulate is None and not a.no_mic and not a.announce and os.environ.get("HEYNOX_SILENT") != "1":
             subprocess.run(["say", "Sorry, my voice connection failed."], check=False)
         return 1
 

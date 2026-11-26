@@ -1,35 +1,60 @@
-"""Detached Grok CLI job for one ask_grok call; announces late answers itself."""
+"""Background Grok CLI job: runs one queued request and leaves the answer in the outbox.
+
+Started detached by fallback.enqueue. At most HEYNOX_JOB_SLOTS jobs run at once;
+the rest wait their turn here. The wake listener picks the outbox file up and
+speaks it, so this process never touches the speaker or the microphone.
+"""
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import shutil
 import sys
 import time
 from pathlib import Path
 
 from . import voice
-from .fallback import run_grok, speak
-from .skills import Library
+from .fallback import run_grok
+from .skills import Library, SkillResult
+
+SLOTS = int(os.environ.get("HEYNOX_JOB_SLOTS", "3"))
+
+
+def take_slot(jobs: Path):
+    """Block until one of SLOTS run-slots is free; returns the held lock file."""
+    jobs.mkdir(parents=True, exist_ok=True)
+    while True:
+        for i in range(SLOTS):
+            f = open(jobs / f"slot-{i}.lock", "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                f.close()
+        time.sleep(0.5)
 
 
 def main(job: Path) -> None:
     spec = json.loads((job / "task.json").read_text())
-    library = Library([voice.REPO / "skills", Path(spec["skills_dir"])])
+    job_id, task = spec["id"], spec["task"]
+    slot = take_slot(job.parent)
     t0 = time.time()
-    res = run_grok(spec["task"], library, skills_dir=Path(spec["skills_dir"]), cwd=Path(spec["cwd"]))
-    tmp = job / "result.tmp"
-    tmp.write_text(json.dumps({"ok": res.ok, "text": res.text}))
-    tmp.rename(job / "result.json")
-    voice.log(f"grok job done in {time.time() - t0:.1f}s ok={res.ok}: {res.text[:300]!r}")
-    for _ in range(40):  # the session either takes the answer or hands it back to us
-        if (job / "consumed").exists():
-            break
-        if (job / "announce").exists():
-            voice.log("announcing late grok answer")
-            speak(res.text, key=voice.load_key(), voice=voice.VOICE)
-            break
-        time.sleep(0.1)
+    voice.log(f"job {job_id} started (waited {t0 - spec['queued_at']:.1f}s in queue): {task[:200]!r}")
+    try:
+        library = Library([voice.REPO / "skills", Path(spec["skills_dir"])])
+        res = run_grok(task, library, skills_dir=Path(spec["skills_dir"]), cwd=Path(spec["cwd"]))
+    except Exception as exc:  # noqa: BLE001 - always report back
+        res = SkillResult(False, f"That job failed: {exc}")
+    duration = time.time() - t0
+    voice.log(f"job {job_id} done in {duration:.1f}s ok={res.ok}: {res.text[:300]!r}")
+    voice.OUTBOX.mkdir(parents=True, exist_ok=True)
+    tmp = voice.OUTBOX / f"{job_id}.tmp"
+    tmp.write_text(json.dumps({"id": job_id, "request": task, "ok": res.ok, "text": res.text,
+                               "duration_s": round(duration, 1), "done_at": time.time()}))
+    tmp.rename(voice.OUTBOX / f"{job_id}.json")  # the listener only looks at *.json
     shutil.rmtree(job, ignore_errors=True)
+    slot.close()
 
 
 if __name__ == "__main__":

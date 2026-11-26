@@ -53,8 +53,13 @@ A skill is any executable with a header in its first lines:
 `ask_grok(request)` does this:
 
 1. BM25 search over the skill descriptions. A clear winner that needs no arguments runs straight away.
-2. Otherwise a detached worker runs `grok -p` (default `grok-4.7`, low effort) with the three closest skills as hints. The worker is told to save a parameterized skill when the task is likely to recur and all of its varying inputs can be arguments.
-3. If the answer comes back within `HEYNOX_GROK_WAIT_S` (25 s), Nox says it in the conversation. Otherwise Nox says it's still working and ends the conversation, and the worker speaks the answer in the same voice through xAI TTS when it's done.
+2. Otherwise the request is queued as a background job and `ask_grok` returns at once. Nox says "This'll take a little longer since I haven't learned that skill yet, but I'm on it." and ends the conversation, so the mic goes straight back to the wake word.
+3. A detached worker (`heynox.worker`, up to `HEYNOX_JOB_SLOTS` = 3 at a time, any number queued) runs `grok -p` (default `grok-4.7`, low effort) with the three closest skills as hints. The worker is told to save a parameterized skill when the task is likely to recur and all of its varying inputs can be arguments. The log has `job <id> queued / started / done in N s`.
+4. The answer lands in `~/.config/hey-nox/outbox/`. The wake listener picks it up between conversations and opens a short spoken session (`heynox.voice --announce`) that tells you the result and listens for a reply. If that session can't start, it falls back to xAI TTS, then `say`.
+
+## YouTube
+
+`youtube_play` finds the best match, opens it in Chrome and checks that the `<video>` is advancing (it starts it itself if autoplay was refused, and tries to skip ads). It drives Chrome over the DevTools protocol in its own profile (`~/.config/hey-nox/chrome`, port 9333), so no macOS automation permission is needed. `youtube_stop` pauses it. For silent tests set `HEYNOX_YT_MUTE=1 HEYNOX_YT_PORT=9334 HEYNOX_YT_PROFILE=/tmp/x`.
 
 ## Install (macOS)
 
@@ -74,7 +79,7 @@ The mic permission belongs to whichever app or binary launches `hey-nox`. If an 
 ./install/hey-nox --simulate "what time is it" "thanks" --out /tmp/nox.wav
 ```
 
-This turns each phrase into speech with `say`, feeds it in place of the mic, writes Nox's replies to the wav, and logs transcripts, tool calls and the time to first audio. Late `ask_grok` answers stay silent too.
+This turns each phrase into speech with `say`, feeds it in place of the mic, writes Nox's replies to the wav, and logs transcripts, tool calls and the time to first audio. Queued `ask_grok` jobs and their announcements stay silent too. To replay a recording through the whole wake loop (several sessions back to back, no sound): `python -m heynox.wake --input in.pcm --session-args --no-mic --out /tmp/x.wav` with `HEYNOX_SILENT=1`, `HEYNOX_LOG`, `HEYNOX_OUTBOX`, `HEYNOX_JOBS` and `HEYNOX_STATUS` pointed at a scratch dir.
 
 ## Settings
 

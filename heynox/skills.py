@@ -57,6 +57,7 @@ class SkillResult:
     ok: bool
     text: str
     after_speech: list[str] = field(default_factory=list)
+    queued: bool = False  # work continues in the background; the answer is announced later
 
 
 _TYPES = {"int": "integer", "integer": "integer", "float": "number", "number": "number",

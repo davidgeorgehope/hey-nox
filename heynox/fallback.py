@@ -1,10 +1,12 @@
 """Fallback for anything no skill covers: hand the task to the Grok CLI agent.
 
-Order: a confident skill match (BM25, no-arg skill) runs directly. Otherwise a
-detached worker runs Grok CLI with the closest skills as hints and asks it to
-save a parameterized skill when the job is likely to recur. If the worker takes
-longer than the voice session wants to wait, it announces the answer on the
-speaker itself when it's done, so the conversation never hangs.
+Order: a confident skill match (BM25, no-arg skill) runs directly. Otherwise the
+request is queued as a background job and the call returns at once, so Nox can
+say "this will take a little longer" instead of going quiet. A detached worker
+(heynox.worker) runs Grok CLI with the closest skills as hints, asks it to save a
+parameterized skill when the job is likely to recur, and drops the answer in the
+outbox; the wake listener then opens a short spoken session to deliver it, even
+if the original conversation is long over. Any number of jobs can be queued.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 from .skills import Library, SkillResult
@@ -25,12 +28,12 @@ GROK_MODEL = os.environ.get("HEYNOX_GROK_MODEL", "grok-4.7")
 GROK_EFFORT = os.environ.get("HEYNOX_GROK_EFFORT", "low")
 GROK_AGENT = os.environ.get("HEYNOX_GROK_AGENT", "grok")
 GROK_CONTEXT = os.environ.get("HEYNOX_GROK_CONTEXT", "")
-WAIT_S = float(os.environ.get("HEYNOX_GROK_WAIT_S", "25"))
 JOB_TIMEOUT_S = float(os.environ.get("HEYNOX_GROK_TIMEOUT_S", "600"))
-HANDOFF = ("Still working on it. The answer will be announced on the speaker when it's ready. "
-           "Tell the user that in a few words and end the conversation.")
+ACK_LINE = "This'll take a little longer since I haven't learned that skill yet, but I'm on it."
+QUEUED = (f'Queued, running in the background. Say exactly this and nothing else: "{ACK_LINE}" '
+          "The answer will be announced out loud when it is done.")
 
-PROMPT = """You are the hands of Nox, a home voice assistant on this Mac. Do this task for the user, then reply with one or two short plain spoken sentences (no markdown, no lists) giving the result.
+PROMPT = """You are the hands of Nox, a home voice assistant on this Mac. Do this task for the user, then finish with one line starting "ANSWER:" followed by one or two short plain spoken sentences (no markdown, no lists) giving the result. Don't narrate while you work.
 
 Task: {task}
 {context}{hints}
@@ -64,6 +67,8 @@ def run_grok(task: str, library: Library, *, skills_dir: Path, cwd: Path) -> Ski
         text = json.loads(proc.stdout or "{}").get("text", "").strip()
     except json.JSONDecodeError:
         text = (proc.stdout or "").strip()[-600:]
+    if "ANSWER:" in text:  # drop any narration before the spoken answer
+        text = text.rsplit("ANSWER:", 1)[1].strip()
     return SkillResult(proc.returncode == 0 and bool(text), text or "Grok didn't come back with an answer.")
 
 
@@ -80,23 +85,24 @@ def speak(text: str, *, key: str, voice: str) -> None:
         subprocess.run(["afplay", f.name], check=False)
 
 
-async def ask_grok(task: str, library: Library, *, skills_dir: Path, cwd: Path, log=print) -> SkillResult:
+def enqueue(task: str, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) -> str:
+    """Queue one background Grok CLI job; returns its id. Returns immediately."""
+    job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
+    job = jobs / job_id
+    job.mkdir(parents=True, exist_ok=True)
+    (job / "task.json").write_text(json.dumps({"id": job_id, "task": task, "skills_dir": str(skills_dir),
+                                               "cwd": str(cwd), "queued_at": time.time()}))
+    subprocess.Popen([sys.executable, "-m", "heynox.worker", str(job)], cwd=Path(__file__).resolve().parents[1],
+                     start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log(f"job {job_id} queued: {task[:200]!r}")
+    return job_id
+
+
+async def ask_grok(task: str, library: Library, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) -> SkillResult:
     hit = library.confident_match(task)
     if hit:
         log(f"skill cache hit for {task!r}: {hit.name}")
         return await asyncio.to_thread(library.run, hit.name, {})
-    job = Path(tempfile.mkdtemp(prefix="hey-nox-job-"))
-    (job / "task.json").write_text(json.dumps({"task": task, "skills_dir": str(skills_dir), "cwd": str(cwd)}))
-    subprocess.Popen([sys.executable, "-m", "heynox.worker", str(job)], cwd=Path(__file__).resolve().parents[1],
-                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    deadline = time.time() + WAIT_S
-    result = job / "result.json"
-    while time.time() < deadline:
-        if result.exists():
-            (job / "consumed").touch()
-            r = json.loads(result.read_text())
-            return SkillResult(r["ok"], r["text"])
-        await asyncio.sleep(0.25)
-    (job / "announce").touch()
-    log(f"ask_grok still running after {WAIT_S:.0f}s; worker will announce ({job})")
-    return SkillResult(True, HANDOFF)
+    enqueue(task, skills_dir=skills_dir, cwd=cwd, jobs=jobs, log=log)
+    return SkillResult(True, QUEUED, queued=True)
