@@ -1,0 +1,83 @@
+# hey-nox
+
+A wake-word home voice assistant for macOS on [Grok Voice](https://docs.x.ai/docs/guides/voice/agent) (speech to speech), with a script library it checks first and the Grok CLI as the fallback agent.
+
+Say the wake word, then talk. Nox answers in about half a second, runs house skills directly, searches the web or X itself, and hands anything bigger to the Grok CLI. When the Grok CLI solves something that will come up again, it saves the solution as a new skill, so next time it runs in under a second.
+
+## How a conversation works
+
+1. Your wake-word listener runs `install/hey-nox --once` (one process per conversation).
+2. `nox-audio` (Swift, `AVAudioEngine` voice processing) captures the mic with echo cancellation and plays Nox's voice. If voice processing can't start, it falls back to plain capture.
+3. The mic is closed while Nox talks and for 0.35 s after, so Nox can't answer itself. Set `HEYNOX_BARGE_IN=1` to keep the mic open over echo cancellation and let people interrupt.
+4. Grok Voice (`grok-voice-3.0`, server VAD) hears the request and either answers, uses `web_search` / `x_search`, calls `run_skill`, or calls `ask_grok`.
+5. After the reply the mic stays open 6 s for a follow-up (10 s if Nox asked a question). Then it plays a soft cue and exits.
+
+## Skills
+
+A skill is any executable with a header in its first lines:
+
+```sh
+#!/bin/sh
+# nox-skill: set_volume
+# description: Set this Mac's speaker volume (0-100), or mute or unmute it.
+# args: level:int Volume 0-100 (optional)
+# side-effects: yes
+```
+
+- Arguments arrive as JSON on stdin and as `NOX_ARG_<NAME>` env vars. Stdout is what Nox says.
+- A stdout line `NOX_AFTER_SPEECH: <command>` runs after Nox finishes talking, for example to start music after the spoken confirmation.
+- Skills load from `skills/` in this repo and from `$HEYNOX_SKILLS` (default `~/.config/hey-nox/skills`). Put house-specific skills there, out of git.
+- The voice model sees every skill's one-line description and calls `run_skill` by name.
+
+## Fallback to the Grok CLI
+
+`ask_grok(request)` does this:
+
+1. BM25 search over the skill descriptions. A clear winner that needs no arguments runs straight away.
+2. Otherwise a detached worker runs `grok -p` (default `grok-4.7`, low effort) with the three closest skills as hints. The worker is told to save a parameterized skill when the task is likely to recur and all of its varying inputs can be arguments.
+3. If the answer comes back within `HEYNOX_GROK_WAIT_S` (25 s), Nox says it in the conversation. Otherwise Nox says it's still working and ends the conversation, and the worker speaks the answer in the same voice through xAI TTS when it's done.
+
+## Install (macOS)
+
+```sh
+git clone https://github.com/davidgeorgehope/hey-nox && cd hey-nox
+./install/install.sh            # builds build/nox-audio, makes .venv, creates ~/.config/hey-nox
+echo 'XAI_API_KEY=...' > ~/.config/hey-nox/env && chmod 600 ~/.config/hey-nox/env
+```
+
+You need Xcode command line tools, Python 3.10+, an xAI API key, and the [Grok CLI](https://x.ai/cli) for `ask_grok`.
+
+The mic permission belongs to whichever app or binary launches `hey-nox`. If an already-approved wake-word listener runs it, it inherits that approval.
+
+## Test without making a sound
+
+```sh
+./install/hey-nox --simulate "what time is it" "thanks" --out /tmp/nox.wav
+```
+
+This turns each phrase into speech with `say`, feeds it in place of the mic, writes Nox's replies to the wav, and logs transcripts, tool calls and the time to first audio. Late `ask_grok` answers stay silent too.
+
+## Settings
+
+Set these in `~/.config/hey-nox/env` as `KEY=value` lines, or in the environment.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `XAI_API_KEY` | | xAI key (or set `HEYNOX_OP_REF` to an `op://` reference) |
+| `HEYNOX_MODEL` | `grok-voice-3.0` | Grok Voice model |
+| `HEYNOX_VOICE` | `rex` | Voice ID (`GET /v1/tts/voices`) |
+| `HEYNOX_REASONING` | `none` | `none` for the fastest replies, `high` for harder questions |
+| `HEYNOX_SKILLS` | `~/.config/hey-nox/skills` | Local skills, and where the Grok CLI saves new ones |
+| `HEYNOX_GROK_CWD` | `~` | Working directory for the Grok CLI |
+| `HEYNOX_GROK_CONTEXT` | | Extra context for the Grok CLI (where notes live, etc.) |
+| `HEYNOX_KEYTERMS` | `Nox` | Comma-separated names to bias speech recognition toward |
+| `HEYNOX_BARGE_IN` | `0` | `1` lets you talk over Nox (needs echo cancellation) |
+| `HEYNOX_FOLLOWUP_S` | `6` | Follow-up window after a reply |
+
+Put a `persona.md` in `~/.config/hey-nox/` to set the personality and household facts. `persona.example.md` shows the format.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest discover tests
+```

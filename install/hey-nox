@@ -1,0 +1,5 @@
+#!/bin/zsh
+# Run one Nox conversation. Point your wake-word listener at this.
+ROOT="${0:A:h:h}"
+cd "$ROOT"
+exec "$ROOT/.venv/bin/python" -m heynox.voice "$@"

@@ -1,0 +1,327 @@
+"""One Nox voice conversation on Grok Voice (speech to speech over WebSocket).
+
+Started once per wake word. Streams mic audio to Grok Voice, plays the reply,
+runs skills / the Grok CLI fallback for tool calls, and ends itself when the
+exchange is over so the wake word takes over again.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import datetime as dt
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import websockets
+
+from .audio import HelperAudio, SimulatedAudio
+from .fallback import ask_grok
+from .skills import Library, SkillResult
+
+REPO = Path(__file__).resolve().parents[1]
+CONFIG = Path(os.environ.get("HEYNOX_CONFIG", Path.home() / ".config/hey-nox"))
+LOCAL_SKILLS = Path(os.environ.get("HEYNOX_SKILLS", CONFIG / "skills"))
+LOG = Path(os.environ.get("HEYNOX_LOG", Path.home() / "Library/Logs/hey-nox.log"))
+
+
+def env(name: str, default: str) -> str:
+    return os.environ.get(name, default)
+
+
+MODEL = env("HEYNOX_MODEL", "grok-voice-3.0")
+VOICE = env("HEYNOX_VOICE", "rex")
+NAME = env("HEYNOX_NAME", "Nox")
+REASONING = env("HEYNOX_REASONING", "none")  # "none" = fastest replies; "high" = smarter
+FIRST_TURN_S = float(env("HEYNOX_FIRST_TURN_S", "8"))
+FOLLOWUP_S = float(env("HEYNOX_FOLLOWUP_S", "6"))
+QUESTION_FOLLOWUP_S = float(env("HEYNOX_QUESTION_FOLLOWUP_S", "10"))
+MAX_S = float(env("HEYNOX_MAX_S", "300"))
+HANGOVER_S = float(env("HEYNOX_HANGOVER_S", "0.35"))
+BARGE_IN = env("HEYNOX_BARGE_IN", "0") == "1"
+KEYTERMS = [t.strip() for t in env("HEYNOX_KEYTERMS", "Nox").split(",") if t.strip()]
+ACK = env("HEYNOX_ACK", "/System/Library/Sounds/Tink.aiff")
+END_CUE = env("HEYNOX_END_CUE", "/System/Library/Sounds/Bottle.aiff")
+
+
+def log(msg: str) -> None:
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(line + "\n")
+
+
+def load_key() -> str:
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if key:
+        return key
+    envfile = CONFIG / "env"
+    if envfile.exists():
+        for line in envfile.read_text().splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() == "XAI_API_KEY" and v.strip():
+                return v.strip().strip('"')
+    ref = os.environ.get("HEYNOX_OP_REF")  # e.g. op://Vault/xAI API key/credential
+    if ref:
+        out = subprocess.run(["op", "read", ref], capture_output=True, text=True, timeout=20)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    raise RuntimeError(f"No XAI_API_KEY (env, {envfile}, or HEYNOX_OP_REF)")
+
+
+def instructions(library: Library) -> str:
+    now = dt.datetime.now().astimezone()
+    persona_file = CONFIG / "persona.md"
+    persona = persona_file.read_text().strip() if persona_file.exists() else (
+        f"You are {NAME}, a witty home voice assistant with dry humour.")
+    return f"""{persona}
+
+# Situation
+You talk out loud through a speaker in the house. It is {now:%A %d %B %Y, %H:%M} ({now.tzname()}).
+Replies are spoken: keep them to one to three short sentences, no lists, no markdown, no narrating your tools.
+Ignore TV audio, background chatter and fragments that are not addressed to you; if you didn't catch a clear request, say nothing.
+
+# Tools
+For anything in the house or on this computer, use a skill first. Available skills:
+{library.catalog() or '- (none yet)'}
+Call run_skill with the skill name and args, using only the argument values the skill lists. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work, call ask_grok with the full request in plain self-contained words; it is slow, so first say a two- or three-word heads-up like "On it." If ask_grok says it is still working, tell the user the answer will be announced and end the conversation.
+
+# Ending
+This is a wake-word speaker, not a chat. When the exchange is complete (question answered, action confirmed, thanks or goodbye), give your short reply and call end_conversation in the same response. Never call end_conversation without speaking first, unless told to stop listening. Don't ask "anything else?". Only keep the conversation open when you genuinely need an answer, and then end with a clear question."""
+
+
+TOOLS = [
+    {"type": "web_search"},
+    {"type": "x_search"},
+    {"type": "function", "name": "end_conversation",
+     "description": "Stop listening and go back to waiting for the wake word.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"type": "function", "name": "run_skill",
+     "description": "Run one of the listed skills. Returns what to tell the user.",
+     "parameters": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "Skill name from the list."},
+         "args": {"type": "object", "description": "Skill arguments by name, if any."}},
+         "required": ["name"]}},
+    {"type": "function", "name": "ask_grok",
+     "description": "Hand a task no skill covers to the Grok agent on this computer. Returns its spoken answer.",
+     "parameters": {"type": "object", "properties": {
+         "request": {"type": "string", "description": "The full request, self-contained."}},
+         "required": ["request"]}},
+]
+
+
+def cue(path: str, volume: float = 0.5) -> None:
+    if path and Path(path).exists():
+        subprocess.Popen(["afplay", "-v", str(volume), path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Session:
+    def __init__(self, ws, audio, library: Library):
+        self.ws, self.audio, self.library = ws, audio, library
+        self.started = time.time()
+        self.deadline = self.started + FIRST_TURN_S
+        self.response_active = False
+        self.tools_in_flight = 0
+        self.user_speaking = False
+        self.ending = False
+        self.mute_until = 0.0
+        self.after_speech: list[str] = []
+        self.reply_text = ""
+        self.t_speech_stop: float | None = None
+        self.latencies: list[float] = []
+        self.done = asyncio.Event()
+        self.end_reason = ""
+
+    async def send(self, event: dict) -> None:
+        await self.ws.send(json.dumps(event))
+
+    async def configure(self) -> None:
+        await self.send({"type": "session.update", "session": {
+            "instructions": instructions(self.library),
+            "voice": VOICE,
+            "reasoning": {"effort": REASONING},
+            "turn_detection": {"type": "server_vad"},
+            "tools": TOOLS,
+            "audio": {
+                "input": {"format": {"type": "audio/pcm", "rate": 24000},
+                          "transcription": {"keyterms": KEYTERMS, "language_hint": "en"}},
+                "output": {"format": {"type": "audio/pcm", "rate": 24000}}},
+        }})
+
+    def mic_open(self) -> bool:
+        if self.ending:
+            return False
+        if BARGE_IN and getattr(self.audio, "vp_active", False):
+            return True
+        return not (self.audio.speaking or self.response_active) and time.time() >= self.mute_until
+
+    async def pump_mic(self) -> None:
+        async for chunk in self.audio.frames():
+            if self.mic_open():
+                await self.send({"type": "input_audio_buffer.append",
+                                 "audio": base64.b64encode(chunk).decode()})
+
+    async def watch_playback(self) -> None:
+        was_speaking = False
+        while not self.done.is_set():
+            await asyncio.sleep(0.05)
+            speaking = self.audio.speaking
+            if was_speaking and not speaking:
+                self.mute_until = time.time() + HANGOVER_S
+                if self.ending and not self.response_active:
+                    self.finish("end_conversation")
+                elif not self.response_active and not self.tools_in_flight:
+                    wait = QUESTION_FOLLOWUP_S if self.reply_text.rstrip().endswith("?") else FOLLOWUP_S
+                    self.deadline = time.time() + wait
+            was_speaking = speaking
+            idle = not (speaking or self.response_active or self.tools_in_flight or self.user_speaking)
+            if idle and self.ending:
+                self.finish("end_conversation")
+            elif idle and time.time() > self.deadline:
+                self.finish("no follow-up")
+            elif time.time() - self.started > MAX_S:
+                self.finish("max length")
+
+    def finish(self, reason: str) -> None:
+        if not self.done.is_set():
+            self.end_reason = reason
+            self.done.set()
+
+    async def handle_tool(self, name: str, call_id: str, raw_args: str) -> None:
+        try:
+            args = json.loads(raw_args or "{}")
+        except json.JSONDecodeError:
+            args = {}
+        t0 = time.time()
+        if name == "end_conversation":
+            self.ending = True
+            await self.send({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": call_id, "output": "ok"}})
+            return
+        self.tools_in_flight += 1
+        try:
+            if name == "run_skill":
+                result = await asyncio.to_thread(self.library.run, str(args.get("name", "")), args.get("args") or {})
+            elif name == "ask_grok":
+                result = await ask_grok(str(args.get("request", "")), self.library,
+                                        skills_dir=LOCAL_SKILLS, cwd=Path(env("HEYNOX_GROK_CWD", str(Path.home()))), log=log)
+            else:
+                result = SkillResult(False, f"Unknown tool {name}.")
+        except Exception as exc:  # a broken skill must not kill the conversation
+            result = SkillResult(False, f"{name} failed: {exc}")
+        self.after_speech += result.after_speech
+        log(f"tool {name} {json.dumps(args)[:200]} -> ok={result.ok} {result.text[:300]!r} ({time.time() - t0:.1f}s)")
+        try:
+            await self.send({"type": "conversation.item.create", "item": {
+                "type": "function_call_output", "call_id": call_id, "output": result.text}})
+            # Let any heads-up finish playing before the answer starts (no overlap).
+            await self.audio.drained.wait()
+            self.response_active = True  # until response.done; keeps the idle timer off
+            await self.send({"type": "response.create"})
+        finally:
+            self.tools_in_flight -= 1
+
+    async def receive(self) -> None:
+        async for raw in self.ws:
+            ev = json.loads(raw)
+            t = ev.get("type", "")
+            if t == "response.output_audio.delta":
+                if self.t_speech_stop is not None:
+                    self.latencies.append(time.time() - self.t_speech_stop)
+                    log(f"latency: first audio {self.latencies[-1]:.2f}s after end of speech")
+                    self.t_speech_stop = None
+                self.audio.play(base64.b64decode(ev["delta"]))
+            elif t == "input_audio_buffer.speech_started":
+                self.user_speaking = True
+                self.deadline = time.time() + 30
+                if BARGE_IN and self.audio.speaking:
+                    log("barge-in: cutting Nox off")
+                    self.audio.flush()
+                    await self.send({"type": "response.cancel"})
+            elif t == "input_audio_buffer.speech_stopped":
+                self.user_speaking = False
+                self.t_speech_stop = time.time()
+            elif t == "conversation.item.input_audio_transcription.completed":
+                log(f"heard: {ev.get('transcript', '')!r}")
+            elif t == "response.created":
+                self.response_active = True
+                self.reply_text = ""
+            elif t == "response.output_audio_transcript.done":
+                self.reply_text = ev.get("transcript", "")
+                log(f"{NAME}: {self.reply_text!r}")
+            elif t == "response.function_call_arguments.done":
+                asyncio.create_task(self.handle_tool(ev.get("name", ""), ev.get("call_id", ""), ev.get("arguments", "")))
+            elif t == "response.done":
+                self.response_active = False
+                if not self.audio.speaking and not self.tools_in_flight and not self.ending:
+                    self.deadline = time.time() + FOLLOWUP_S
+            elif t == "error":
+                log(f"api error: {ev.get('error')}")
+        self.finish("socket closed")
+
+
+async def run(sim: list[str] | None, sim_out: Path | None) -> int:
+    t0 = time.time()
+    library = Library([REPO / "skills", LOCAL_SKILLS])
+    key = load_key()
+    if sim:
+        os.environ["HEYNOX_SILENT"] = "1"
+        audio = SimulatedAudio(sim, sim_out or Path("/tmp/hey-nox-sim.wav"), log=log)
+    else:
+        if os.environ.get("HEYNOX_SILENT") != "1":
+            cue(ACK, 0.6)
+        audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
+                            voice_processing=env("HEYNOX_VP", "1") == "1", log=log)
+    connect = websockets.connect(f"wss://api.x.ai/v1/realtime?model={MODEL}",
+                                 additional_headers={"Authorization": f"Bearer {key}"},
+                                 max_size=16 * 1024 * 1024, close_timeout=1)
+    ws, _ = await asyncio.gather(connect, audio.start())
+    session = Session(ws, audio, library)
+    tasks = []
+    try:
+        await session.configure()
+        log(f"session up in {time.time() - t0:.2f}s model={MODEL} voice={VOICE} skills={len(library.skills)} "
+            f"aec={getattr(audio, 'vp_active', False)} barge_in={BARGE_IN}")
+        tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
+        await session.done.wait()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await ws.close()
+        await audio.close()
+        if not sim and os.environ.get("HEYNOX_SILENT") != "1":
+            cue(END_CUE, 0.3)
+        for cmd in session.after_speech:
+            log(f"after speech: {cmd}")
+            subprocess.Popen(shlex.split(cmd), start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lat = ", ".join(f"{x:.2f}" for x in session.latencies) or "n/a"
+        log(f"session ended after {time.time() - session.started:.1f}s ({session.end_reason}); latencies [{lat}]")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="One Nox voice conversation.")
+    p.add_argument("--simulate", nargs="+", metavar="UTTERANCE",
+                   help="Silent test: inject these as speech, write replies to --out.")
+    p.add_argument("--out", type=Path, help="wav for simulated replies")
+    p.add_argument("--once", action="store_true", help="(accepted for wake-listener compatibility)")
+    a = p.parse_args()
+    try:
+        return asyncio.run(run(a.simulate, a.out))
+    except Exception as exc:
+        log(f"fatal: {exc!r}")
+        if not a.simulate and os.environ.get("HEYNOX_SILENT") != "1":
+            subprocess.run(["say", "Sorry, my voice connection failed."], check=False)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
