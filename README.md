@@ -61,6 +61,18 @@ A skill is any executable with a header in its first lines:
 
 `youtube_play` finds the best match, opens it in Chrome and checks that the `<video>` is advancing (it starts it itself if autoplay was refused, and tries to skip ads). It drives Chrome over the DevTools protocol in its own profile (`~/.config/hey-nox/chrome`, port 9333), so no macOS automation permission is needed. `youtube_stop` pauses it. For silent tests set `HEYNOX_YT_MUTE=1 HEYNOX_YT_PORT=9334 HEYNOX_YT_PROFILE=/tmp/x`.
 
+
+## Smoker
+
+`smoker_status` and `smoker_lock` talk to the GE Profile indoor smoker over SmartHQ (unofficial `gehomesdk`). They live in this repo but use a separate Python 3.11 venv, because the main hey-nox venv may be too new for that library:
+
+```sh
+/opt/homebrew/bin/python3.11 -m venv ~/.config/hey-nox/smarthq-venv
+~/.config/hey-nox/smarthq-venv/bin/pip install gehomesdk
+```
+
+Put `SMARTHQ_USERNAME` and `SMARTHQ_PASSWORD` in `~/.config/hey-nox/smarthq.env` (chmod 600). The lock ERD is `0x0004` with values `01` (locked) and `02` (unlocked). A successful cloud write can still be ignored, especially while a cook or preheat is running; `smoker_lock` re-reads the ERD and says so if it didn't take. There is no heat or start skill.
+
 ## Install (macOS)
 
 ```sh
