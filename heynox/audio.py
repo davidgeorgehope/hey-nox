@@ -86,6 +86,15 @@ class HelperAudio:
                     continue
             yield chunk
 
+    async def discard_backlog(self) -> None:
+        """Drop mic frames already buffered (they predate now); stop at the first real-time wait."""
+        assert self.proc and self.proc.stdout
+        while True:
+            try:
+                await asyncio.wait_for(self.proc.stdout.readexactly(CHUNK), 0.02)
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                return
+
     def _send(self, kind: bytes, payload: bytes = b"") -> None:
         if self.proc and self.proc.stdin and not self.proc.stdin.is_closing():
             self.proc.stdin.write(kind + struct.pack("<I", len(payload)) + payload)
@@ -123,7 +132,8 @@ class SimulatedAudio:
 
     vp_active = True
 
-    def __init__(self, utterances: list[str], out_wav: Path, *, gap_s: float = 1.0, log=print):
+    def __init__(self, utterances: list[str], out_wav: Path, *, gap_s: float = 1.0, log=print, live=None):
+        self.live = live
         self.pending = [tts_pcm(u) for u in utterances]
         self.texts = list(utterances)
         self.out = wave.open(str(out_wav), "wb")
@@ -149,9 +159,20 @@ class SimulatedAudio:
                 self.drained.set()
                 self._next_at = time.time() + self.gap_s
 
+    async def discard_backlog(self) -> None:
+        return
+
     async def frames(self):
         silence = b"\x00" * CHUNK
+        buf = b""
         while True:
+            if self.live is not None:  # tests: the rest of the wake detector's mic stream
+                while not self.live.empty():
+                    buf += self.live.get()
+                if len(buf) >= CHUNK:
+                    yield buf[:CHUNK]; buf = buf[CHUNK:]
+                    await asyncio.sleep(0.05)
+                    continue
             if self.pending and not self.speaking and time.time() >= self._next_at:
                 pcm = self.pending.pop(0)
                 self.log(f"sim: user says {self.texts.pop(0)!r}")

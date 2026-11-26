@@ -4,9 +4,28 @@ A wake-word home voice assistant for macOS on [Grok Voice](https://docs.x.ai/doc
 
 Say the wake word, then talk. Nox answers in about half a second, runs house skills directly, searches the web or X itself, and hands anything bigger to the Grok CLI. When the Grok CLI solves something that will come up again, it saves the solution as a new skill, so next time it runs in under a second.
 
+## Wake word
+
+`nox-ear` (Swift) owns the microphone permission, captures the mic and pipes it to `heynox.wake`, which runs a local streaming recogniser (Vosk, small English model, no cloud) and fuzzy-matches "hey Nox" (it hears "hey knocks", "they knox" and so on). On a match it starts a conversation and hands it the last ~2 s of audio plus the live mic, so a run-on "hey Nox, what's the weather" in one breath works with no pause and no chime. A bare "hey Nox" gets "Yes?".
+
+```sh
+./install/install.sh
+./install/install-wake.sh [old-listener-launchd-label]   # macOS asks once: allow nox-ear to use the microphone
+```
+
+`install-wake.sh` only stops the old listener after nox-ear is hearing real audio. Logs: `~/Library/Logs/hey-nox-wake.log` and `hey-nox.log`.
+
+To test the whole chain without a sound, replay a recording at real time (the conversation runs with a simulated mic and speaker):
+
+```sh
+say -o /tmp/p.wav --data-format=LEI16@24000 "Hey Nox, what's the weather"
+# prepend 1 s of silence, then:
+.venv/bin/python -m heynox.wake --input /tmp/in.pcm --session-args --no-mic --out /tmp/out.wav
+```
+
 ## How a conversation works
 
-1. Your wake-word listener runs `install/hey-nox --once` (one process per conversation).
+1. The wake detector runs `install/hey-nox --once --preroll-stdin` (one process per conversation). You can also run it directly from any other wake listener.
 2. `nox-audio` (Swift, `AVAudioEngine` voice processing) captures the mic with echo cancellation and plays Nox's voice. If voice processing can't start, it falls back to plain capture.
 3. The mic is closed while Nox talks and for 0.35 s after, so Nox can't answer itself. Set `HEYNOX_BARGE_IN=1` to keep the mic open over echo cancellation and let people interrupt.
 4. Grok Voice (`grok-voice-3.0`, server VAD) hears the request and either answers, uses `web_search` / `x_search`, calls `run_skill`, or calls `ask_grok`.
@@ -71,6 +90,7 @@ Set these in `~/.config/hey-nox/env` as `KEY=value` lines, or in the environment
 | `HEYNOX_GROK_CWD` | `~` | Working directory for the Grok CLI |
 | `HEYNOX_GROK_CONTEXT` | | Extra context for the Grok CLI (where notes live, etc.) |
 | `HEYNOX_KEYTERMS` | `Nox` | Comma-separated names to bias speech recognition toward |
+| `HEYNOX_VP` | `0` | `1` turns on macOS voice processing (echo cancellation, noise suppression) on the mic |
 | `HEYNOX_BARGE_IN` | `0` | `1` lets you talk over Nox (needs echo cancellation) |
 | `HEYNOX_FOLLOWUP_S` | `6` | Follow-up window after a reply |
 

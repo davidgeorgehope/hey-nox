@@ -12,9 +12,11 @@ import base64
 import datetime as dt
 import json
 import os
+import queue
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -92,6 +94,9 @@ For anything in the house or on this computer, use a skill first. Available skil
 {library.catalog() or '- (none yet)'}
 Call run_skill with the skill name and args, using only the argument values the skill lists. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work, call ask_grok with the full request in plain self-contained words; it is slow, so first say a two- or three-word heads-up like "On it." If ask_grok says it is still working, tell the user the answer will be announced and end the conversation.
 
+# Waking
+The conversation starts when someone says "hey Nox", and that phrase is the start of the audio you hear, often followed straight away by the request. Answer the request. If they only said your name, reply "Yes?" and nothing more.
+
 # Ending
 This is a wake-word speaker, not a chat. When the exchange is complete (question answered, action confirmed, thanks or goodbye), give your short reply and call end_conversation in the same response. Never call end_conversation without speaking first, unless told to stop listening. Don't ask "anything else?". Only keep the conversation open when you genuinely need an answer, and then end with a clear question."""
 
@@ -122,6 +127,40 @@ def cue(path: str, volume: float = 0.5) -> None:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+class Preroll:
+    """Mic audio handed over on stdin by the wake detector until our own mic is up.
+
+    With keep_live=True (tests) it keeps collecting after take() and serves the
+    rest as the simulated microphone, so a run-on request survives the handoff.
+    """
+
+    def __init__(self, keep_live: bool = False) -> None:
+        self.chunks: list[bytes] = []
+        self.live: "queue.Queue[bytes]" = queue.Queue()
+        self.active = True
+        self.keep_live = keep_live
+        self._lock = threading.Lock()
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self) -> None:
+        while True:
+            data = sys.stdin.buffer.read1(65536)
+            if not data:
+                return
+            with self._lock:
+                if self.active:
+                    self.chunks.append(data)
+                elif self.keep_live:
+                    self.live.put(data)
+                else:
+                    return
+
+    def take(self) -> bytes:
+        with self._lock:
+            self.active = False
+            return b"".join(self.chunks)
+
+
 class Session:
     def __init__(self, ws, audio, library: Library):
         self.ws, self.audio, self.library = ws, audio, library
@@ -138,6 +177,8 @@ class Session:
         self.latencies: list[float] = []
         self.done = asyncio.Event()
         self.end_reason = ""
+        self.sent_chunks = 0
+        self.peak = 0
 
     async def send(self, event: dict) -> None:
         await self.ws.send(json.dumps(event))
@@ -162,9 +203,19 @@ class Session:
             return True
         return not (self.audio.speaking or self.response_active) and time.time() >= self.mute_until
 
+    async def send_preroll(self, pcm: bytes) -> None:
+        """Audio from just before/while the wake phrase was said, as the first thing heard."""
+        for i in range(0, len(pcm), 9600):
+            await self.send({"type": "input_audio_buffer.append",
+                             "audio": base64.b64encode(pcm[i:i + 9600]).decode()})
+        log(f"preroll: sent {len(pcm) / 48000:.1f}s of wake audio")
+
     async def pump_mic(self) -> None:
         async for chunk in self.audio.frames():
+            level = max(abs(int.from_bytes(chunk[i:i + 2], "little", signed=True)) for i in range(0, len(chunk), 40))
+            self.peak = max(self.peak, level)
             if self.mic_open():
+                self.sent_chunks += 1
                 await self.send({"type": "input_audio_buffer.append",
                                  "audio": base64.b64encode(chunk).decode()})
 
@@ -267,18 +318,19 @@ class Session:
         self.finish("socket closed")
 
 
-async def run(sim: list[str] | None, sim_out: Path | None) -> int:
+async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool = False) -> int:
     t0 = time.time()
+    preroll = Preroll(keep_live=sim is not None) if preroll_stdin else None
     library = Library([REPO / "skills", LOCAL_SKILLS])
     key = load_key()
-    if sim:
+    if sim is not None:
         os.environ["HEYNOX_SILENT"] = "1"
-        audio = SimulatedAudio(sim, sim_out or Path("/tmp/hey-nox-sim.wav"), log=log)
+        audio = SimulatedAudio(sim, sim_out or Path("/tmp/hey-nox-sim.wav"), log=log, live=preroll.live if preroll else None)
     else:
-        if os.environ.get("HEYNOX_SILENT") != "1":
+        if os.environ.get("HEYNOX_SILENT") != "1" and not preroll:
             cue(ACK, 0.6)
         audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
-                            voice_processing=env("HEYNOX_VP", "1") == "1", log=log)
+                            voice_processing=env("HEYNOX_VP", "0") == "1", log=log)
     connect = websockets.connect(f"wss://api.x.ai/v1/realtime?model={MODEL}",
                                  additional_headers={"Authorization": f"Bearer {key}"},
                                  max_size=16 * 1024 * 1024, close_timeout=1)
@@ -287,6 +339,9 @@ async def run(sim: list[str] | None, sim_out: Path | None) -> int:
     tasks = []
     try:
         await session.configure()
+        if preroll:
+            await audio.discard_backlog()  # our own mic's frames from before now are inside the preroll
+            await session.send_preroll(preroll.take())
         log(f"session up in {time.time() - t0:.2f}s model={MODEL} voice={VOICE} skills={len(library.skills)} "
             f"aec={getattr(audio, 'vp_active', False)} barge_in={BARGE_IN}")
         tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
@@ -296,12 +351,13 @@ async def run(sim: list[str] | None, sim_out: Path | None) -> int:
             task.cancel()
         await ws.close()
         await audio.close()
-        if not sim and os.environ.get("HEYNOX_SILENT") != "1":
+        if sim is None and os.environ.get("HEYNOX_SILENT") != "1":
             cue(END_CUE, 0.3)
         for cmd in session.after_speech:
             log(f"after speech: {cmd}")
             subprocess.Popen(shlex.split(cmd), start_new_session=True,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(f"mic: sent {session.sent_chunks} chunks, peak level {session.peak}")
         lat = ", ".join(f"{x:.2f}" for x in session.latencies) or "n/a"
         log(f"session ended after {time.time() - session.started:.1f}s ({session.end_reason}); latencies [{lat}]")
     return 0
@@ -313,12 +369,15 @@ def main() -> int:
                    help="Silent test: inject these as speech, write replies to --out.")
     p.add_argument("--out", type=Path, help="wav for simulated replies")
     p.add_argument("--once", action="store_true", help="(accepted for wake-listener compatibility)")
+    p.add_argument("--preroll-stdin", action="store_true",
+                   help="start with the wake phrase audio the wake detector writes on stdin")
+    p.add_argument("--no-mic", action="store_true", help="simulated mic with no utterances (tests)")
     a = p.parse_args()
     try:
-        return asyncio.run(run(a.simulate, a.out))
+        return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin))
     except Exception as exc:
         log(f"fatal: {exc!r}")
-        if not a.simulate and os.environ.get("HEYNOX_SILENT") != "1":
+        if a.simulate is None and not a.no_mic and os.environ.get("HEYNOX_SILENT") != "1":
             subprocess.run(["say", "Sorry, my voice connection failed."], check=False)
         return 1
 
