@@ -6,11 +6,18 @@ A skill is any executable file whose first lines carry a header:
     # description: Say whether the pool pump is on or off.
     # args: hours:int Number of hours to run (optional)
     # side-effects: yes
+    # verify-after: 60
 
 Arguments arrive as JSON on stdin and as NOX_ARG_<NAME> env vars. Whatever the
 script prints on stdout is the result Nox speaks. A line starting with
 "NOX_AFTER_SPEECH:" is stripped from the result and run once Nox stops talking
 (for example to start music after the spoken confirmation).
+
+Every run is checked (see heynox.outcomes): by default a run passes when it exits 0 with a
+non-empty result inside its timeout. A skill whose effect can quietly fail later (music
+that stops after an ad, a lock the appliance ignored) adds "verify-after: N": N seconds
+after the run, the same executable runs again with NOX_VERIFY=1, the original NOX_ARG_*
+and NOX_RESULT (what the run printed), and prints "ok: <why>" or "fail: <why>".
 """
 from __future__ import annotations
 
@@ -22,7 +29,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HEADER_RE = re.compile(r"^#\s*(nox-skill|description|args?|side-effects)\s*:\s*(.*)$", re.I)
+HEADER_RE = re.compile(r"^#\s*(nox-skill|description|args?|side-effects|verify-after)\s*:\s*(.*)$", re.I)
 ARG_RE = re.compile(r"^(\w+)(?::(\w+))?\s*(.*)$")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 STOP = frozenset("a an the to of in for and or is it me my please can you what whats do does".split())
@@ -44,6 +51,7 @@ class Skill:
     path: Path
     args: tuple[Arg, ...] = ()
     side_effects: bool = True
+    verify_after: float | None = None  # seconds; None = only the default check
 
     def signature(self) -> str:
         if not self.args:
@@ -58,6 +66,7 @@ class SkillResult:
     text: str
     after_speech: list[str] = field(default_factory=list)
     queued: bool = False  # work continues in the background; the answer is announced later
+    ran: tuple[str, dict] | None = None  # (skill, args) when a tool ran a skill on the model's behalf
 
 
 _TYPES = {"int": "integer", "integer": "integer", "float": "number", "number": "number",
@@ -88,7 +97,11 @@ def parse_skill(path: Path) -> Skill | None:
             args.append(Arg(m.group(1), _TYPES.get((m.group(2) or "string").lower(), "string"),
                             help_, "optional" in help_.lower()))
     side = (fields.get("side-effect") or ["yes"])[0].lower() not in {"no", "false", "none"}
-    return Skill(name, desc, path, tuple(args), side)
+    try:
+        after = float((fields.get("verify-after") or [""])[0].split()[0])
+    except (ValueError, IndexError):
+        after = None
+    return Skill(name, desc, path, tuple(args), side, after)
 
 
 def tokens(text: str) -> list[str]:
@@ -152,6 +165,24 @@ class Library:
             return skill
         return None
 
+    def verify(self, name: str, args: dict, result_text: str, *, timeout: float = 60) -> tuple[bool, str]:
+        """Run a skill's verify-after hook now: (ok, reason)."""
+        skill = self.skills.get(name)
+        if not skill:
+            return False, f"no skill named {name}"
+        env = dict(os.environ, NOX_VERIFY="1", NOX_RESULT=result_text)
+        for k, v in (args or {}).items():
+            env[f"NOX_ARG_{k.upper()}"] = v if isinstance(v, str) else json.dumps(v)
+        try:
+            proc = subprocess.run([str(skill.path)], input=json.dumps(args or {}), capture_output=True,
+                                  text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return False, f"verify timed out after {timeout:.0f}s"
+        out = (proc.stdout or "").strip().splitlines()
+        line = out[-1] if out else (proc.stderr or "").strip()[-200:]
+        ok = proc.returncode == 0 and not line.lower().startswith("fail")
+        return ok, re.sub(r"^(?:ok|fail)\s*:\s*", "", line, flags=re.I) or f"exit {proc.returncode}"
+
     def run(self, name: str, args: dict | None = None, *, timeout: float = 60) -> SkillResult:
         skill = self.skills.get(name)
         if not skill:
@@ -173,5 +204,5 @@ class Library:
         text = "\n".join(ln for ln in lines if not ln.startswith(AFTER_PREFIX)).strip()
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()[-300:]
-            return SkillResult(False, text or err or f"{name} failed (exit {proc.returncode}).", after)
-        return SkillResult(True, text or "Done.", after)
+            return SkillResult(False, text or err or f"{name} failed (exit {proc.returncode}).", after, ran=(name, args))
+        return SkillResult(True, text or "Done.", after, ran=(name, args))

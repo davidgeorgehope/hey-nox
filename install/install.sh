@@ -6,6 +6,9 @@ cd "$ROOT"
 mkdir -p build
 swiftc -O audio/NoxAudio.swift -o build/nox-audio
 swiftc -O audio/NoxEar.swift -o build/nox-ear -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker audio/Info.plist
+# NoxMusic holds the Music Automation + Accessibility grants: only build it when missing,
+# since an ad-hoc rebuild means granting both again (music/build.sh to force).
+[[ -d build/NoxMusic.app ]] || music/build.sh
 MODEL="$HOME/.cache/hey-nox/vosk-model-small-en-us-0.15"
 if [[ ! -d "$MODEL" ]]; then
   mkdir -p "${MODEL:h}"

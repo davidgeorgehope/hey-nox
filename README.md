@@ -60,17 +60,50 @@ A skill is any executable with a header in its first lines:
 - A stdout line `NOX_AFTER_SPEECH: <command>` runs after Nox finishes talking, for example to start music after the spoken confirmation.
 - Skills load from `skills/` in this repo and from `$HEYNOX_SKILLS` (default `~/.config/hey-nox/skills`). Put house-specific skills there, out of git.
 - The voice model sees every skill's one-line description and calls `run_skill` by name.
+- Every run is checked and written to the outcome log (below). By default a run passes when it exits 0 with a non-empty result inside its timeout. If the effect can quietly fail later, add a verify hook to the header:
+
+  ```sh
+  # verify-after: 60
+  ```
+
+  60 s after the run, the same executable runs again with `NOX_VERIFY=1`, the original `NOX_ARG_*` and `NOX_RESULT` (what the run printed). It prints `ok: <why>` or `fail: <why>` (a non-zero exit also fails). A later tool call before the check (a pause after a play, say) marks it superseded rather than failed. See `music_play` / `skills/music.py` for an example.
 
 ## Fallback to the Grok CLI
 
 `ask_grok(request)` does this:
 
-1. A play/stop-music request ("play some country music", "play some country and western", "stop the music") runs `youtube_play` or `youtube_stop` directly, with the genre, artist or song as the query. Otherwise BM25 search over the skill descriptions: a clear winner that needs no arguments runs straight away.
+1. A music request ("play some country music", "play some drum and bass", "stop the music", "next song", "resume the music") runs `music_play`, `music_pause`, `music_next` or `music_resume` directly, with the genre, artist or song as the query. Only an explicit video request goes to `youtube_play`. Otherwise BM25 search over the skill descriptions: a clear winner that needs no arguments runs straight away.
 2. Otherwise the request is queued as a background job and `ask_grok` returns at once. Nox says "This'll take a little longer since I haven't learned that skill yet, but I'm on it." and ends the conversation, so the mic goes straight back to the wake word.
 3. A detached worker (`heynox.worker`, up to `HEYNOX_JOB_SLOTS` = 3 at a time, any number queued) runs `grok -p` (default `grok-4.7`, low effort) with the three closest skills as hints. The worker is told to save a parameterized skill when the task is likely to recur and all of its varying inputs can be arguments. The log has `job <id> queued / started / done in N s`.
 4. The answer lands in `~/.config/hey-nox/outbox/`. The wake listener picks it up between conversations and opens a short spoken session (`heynox.voice --announce`) that tells you the result and listens for a reply. If that session can't start, it falls back to xAI TTS, then `say`.
 
-## YouTube
+## Music (Apple Music)
+
+`music_play(query)` plays through the Music app, verifies Music reports `playing`, and says what started. In order:
+
+1. Drum and bass in any spelling ("dnb", "drum n bass", and the "drummer beats" mishearing) plays the UKF Liquid Drum and Bass playlist on shuffle.
+2. A library playlist with exactly that name plays from AppleScript.
+3. Apple Music's public search page picks the best match: an exact artist (their top songs, then Autoplay), song (that song, then Autoplay), album or playlist name, else the first playlist (genres: "country and western" gets Outlaw Country Essentials, "jazz" gets Jazz Chill). The page opens in Music, and its Play / Shuffle button is pressed through Accessibility. The button is only pressed once the page header carries the item's own id, so a stale page is never played. Focus goes back to whatever app was in front.
+4. Library tracks matching the name, artist, album or genre.
+5. YouTube in Chrome, only if all of that failed.
+
+`music_pause` (also pauses a YouTube fallback), `music_resume` and `music_next` are plain AppleScript. `music_play` has `verify-after: 60`: a minute later Music must still be playing and advancing.
+
+Everything goes through `build/NoxMusic.app` (`music/NoxMusic.swift`, built by `music/build.sh`, started with `open` by `music/nox-music.sh`), so the Automation (control Music) and Accessibility grants belong to NoxMusic, whoever runs it. Grant both once (System Settings > Privacy & Security > Accessibility / Automation). The app is ad-hoc signed unless an Apple Development identity is usable, so a rebuild means granting again. Silent test: set Music's own volume to 0 first (`tell application "Music" to set sound volume to 0`), then put it back.
+
+## Outcome log
+
+Every conversation that really started (a verified wake, a handoff or an announcement) is written to `~/.local/state/hey-nox/outcomes.jsonl` (`$HEYNOX_OUTCOMES`), one JSON object per line. Chatter the wake listener rejects never goes in. Kinds:
+
+- `tool`: every dispatch (`run_skill`, `ask_grok`, including skills `ask_grok` ran itself), with skill, args, result, duration and the default check.
+- `check`: a skill's `verify-after` result.
+- `request`: one per conversation at the end, with the Vosk text, final transcript, `wake_verified`, follow-ups heard, replies, tools, end reason, and `outcome` ok/fail with reasons. A verified wake with no tool and no spoken answer is a failure, and so is a Grok Voice error.
+- `repeat`: the same request again (half the words shared), or a correction ("no, I said..."), within 30 s of the last conversation ending. That's a strong sign the previous one failed.
+- `voice_error`, and `job` (an `ask_grok` background job finished, ok or not).
+
+`tools/outcomes-report.sh [since] [--all]` prints the failures, for example `tools/outcomes-report.sh 13:00`, `tools/outcomes-report.sh "2026-11-27 09:00"` or `tools/outcomes-report.sh 2h`.
+
+## YouTube (video fallback)
 
 `youtube_play` finds the best match, opens it in Chrome and checks that the `<video>` is advancing (it starts it itself if autoplay was refused, and tries to skip ads). It drives Chrome over the DevTools protocol in its own profile (`~/.config/hey-nox/chrome`, port 9333), so no macOS automation permission is needed. `youtube_stop` pauses it. For silent tests set `HEYNOX_YT_MUTE=1 HEYNOX_YT_PORT=9334 HEYNOX_YT_PROFILE=/tmp/x`.
 

@@ -14,7 +14,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import voice
+from . import outcomes, voice
 from .fallback import run_grok
 from .skills import Library, SkillResult
 
@@ -48,6 +48,11 @@ def main(job: Path) -> None:
         res = SkillResult(False, f"That job failed: {exc}")
     duration = time.time() - t0
     voice.log(f"job {job_id} done in {duration:.1f}s ok={res.ok}: {res.text[:300]!r}")
+    try:
+        outcomes.append({"kind": "job", "job": job_id, "request": spec.get("request_id"), "task": task[:300],
+                         "ok": res.ok, "result": res.text[:400], "duration_s": round(duration, 1)})
+    except OSError:
+        pass
     voice.OUTBOX.mkdir(parents=True, exist_ok=True)
     tmp = voice.OUTBOX / f"{job_id}.tmp"
     tmp.write_text(json.dumps({"id": job_id, "request": task, "ok": res.ok, "text": res.text,

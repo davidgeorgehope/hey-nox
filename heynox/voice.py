@@ -22,6 +22,7 @@ from pathlib import Path
 
 import websockets
 
+from . import outcomes
 from .audio import HelperAudio, SimulatedAudio
 from .fallback import ask_grok
 from .skills import Library, SkillResult
@@ -48,7 +49,7 @@ QUESTION_FOLLOWUP_S = float(env("HEYNOX_QUESTION_FOLLOWUP_S", "10"))
 MAX_S = float(env("HEYNOX_MAX_S", "300"))
 HANGOVER_S = float(env("HEYNOX_HANGOVER_S", "0.35"))
 BARGE_IN = env("HEYNOX_BARGE_IN", "0") == "1"
-KEYTERMS = [t.strip() for t in env("HEYNOX_KEYTERMS", "Nox").split(",") if t.strip()]
+KEYTERMS = [t.strip() for t in env("HEYNOX_KEYTERMS", "Nox,drum and bass").split(",") if t.strip()]
 ACK = env("HEYNOX_ACK", "/System/Library/Sounds/Tink.aiff")
 END_CUE = env("HEYNOX_END_CUE", "/System/Library/Sounds/Bottle.aiff")
 
@@ -94,7 +95,7 @@ Ignore TV audio, background chatter and fragments that are not addressed to you;
 # Tools
 For anything in the house or on this computer, use a skill first. Available skills:
 {library.catalog() or '- (none yet)'}
-Call run_skill with the skill name and args, using only the argument values the skill lists. For skills that start media (like youtube_play) say a two-word heads-up such as "On it." first, since they take a few seconds. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work that no skill covers, call ask_grok straight away with the full request in plain self-contained words. Don't say anything before calling it: ask_grok returns at once, queues the work in the background, and tells you the exact words to say. The answer is announced out loud later, when the job is done, so after that one sentence call end_conversation.
+Call run_skill with the skill name and args, using only the argument values the skill lists. Play any music (genres, artists, songs, albums, playlists, "something to relax to") with music_play, which uses Apple Music; pause, resume and skip with music_pause, music_resume and music_next. Use youtube_play only when the user asks for a video. For skills that start media (like music_play) say a two-word heads-up such as "On it." first, since they take a few seconds. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work that no skill covers, call ask_grok straight away with the full request in plain self-contained words. Don't say anything before calling it: ask_grok returns at once, queues the work in the background, and tells you the exact words to say. The answer is announced out loud later, when the job is done, so after that one sentence call end_conversation.
 
 # Waking
 The conversation starts when someone says "hey Nox". Your first turn is that audio or its transcript, often with the request straight after the name. Answer the request. If they only said your name, reply "Yes?" and nothing more.
@@ -164,8 +165,9 @@ class Preroll:
 
 
 class Session:
-    def __init__(self, ws, audio, library: Library):
+    def __init__(self, ws, audio, library: Library, rec: outcomes.Recorder | None = None):
         self.ws, self.audio, self.library = ws, audio, library
+        self.rec = rec or outcomes.Recorder("simulate", spawn_checks=False, path=Path("/dev/null"))
         self.started = time.time()
         self.deadline = self.started + FIRST_TURN_S
         self.response_active = False
@@ -217,6 +219,7 @@ class Session:
             self.finish("not addressed")
             return
         log(f"heard (wake clip): {msg['text']!r}")
+        self.rec.wake(msg["text"], msg.get("vosk"))
         self.t_speech_stop = self.first_action_from = float(msg.get("speech_end") or time.time())
         await self.send({"type": "conversation.item.create", "item": {
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": msg["text"]}]}})
@@ -295,6 +298,13 @@ class Session:
         self.after_speech += result.after_speech
         log(f"tool {name} {json.dumps(args)[:200]} -> ok={result.ok} {result.text[:300]!r} ({time.time() - t0:.1f}s)")
         try:
+            skill, skill_args = result.ran or (None, None)
+            spec = self.library.skills.get(skill) if skill else None
+            self.rec.tool(name, args, ok=result.ok, text=result.text, duration_s=time.time() - t0, skill=skill,
+                          skill_args=skill_args, queued=result.queued, verify_after=spec.verify_after if spec else None)
+        except Exception as exc:  # noqa: BLE001 - the outcome log must never break a conversation
+            log(f"outcomes: {exc!r}")
+        try:
             await self.send({"type": "conversation.item.create", "item": {
                 "type": "function_call_output", "call_id": call_id, "output": result.text}})
             # Let any heads-up finish playing before the answer starts (no overlap).
@@ -328,12 +338,14 @@ class Session:
                 self.t_speech_stop = time.time()
             elif t == "conversation.item.input_audio_transcription.completed":
                 log(f"heard: {ev.get('transcript', '')!r}")
+                self.rec.heard_text(ev.get("transcript", ""))
             elif t == "response.created":
                 self.response_active = True
                 self.reply_text = ""
             elif t == "response.output_audio_transcript.done":
                 self.reply_text = ev.get("transcript", "")
                 log(f"{NAME}: {self.reply_text!r}")
+                self.rec.reply(self.reply_text)
             elif t == "response.function_call_arguments.done":
                 asyncio.create_task(self.handle_tool(ev.get("name", ""), ev.get("call_id", ""), ev.get("arguments", "")))
             elif t == "response.done":
@@ -342,6 +354,7 @@ class Session:
                     self.deadline = time.time() + FOLLOWUP_S
             elif t == "error":
                 log(f"api error: {ev.get('error')}")
+                self.rec.error(ev.get("error"))
         self.finish("socket closed")
 
 
@@ -379,7 +392,9 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
                                  additional_headers={"Authorization": f"Bearer {key}"},
                                  max_size=16 * 1024 * 1024, close_timeout=1)
     ws, _ = await asyncio.gather(connect, audio.start())
-    session = Session(ws, audio, library)
+    mode = "simulate" if sim is not None else "announce" if announce else "wake" if heard_stdin else "handoff"
+    rec = outcomes.Recorder(mode, skill_dirs=[REPO / "skills", LOCAL_SKILLS])
+    session = Session(ws, audio, library, rec)
     tasks = []
     try:
         await session.configure()
@@ -401,6 +416,10 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             log(f"announcing {len(announce)} finished job(s) by voice")
         await session.done.wait()
     finally:
+        try:
+            rec.finish(session.end_reason or "error")
+        except Exception as exc:  # noqa: BLE001
+            log(f"outcomes: {exc!r}")
         for task in tasks:
             task.cancel()
         await ws.close()
@@ -436,6 +455,10 @@ def main() -> int:
         return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin, a.announce, a.heard_stdin))
     except Exception as exc:
         log(f"fatal: {exc!r}")
+        try:
+            outcomes.append({"kind": "voice_error", "request": None, "error": f"fatal: {exc!r}"[:500]})
+        except OSError:
+            pass
         if a.simulate is None and not a.no_mic and not a.announce and not a.heard_stdin and os.environ.get("HEYNOX_SILENT") != "1":
             subprocess.run(["say", "Sorry, my voice connection failed."], check=False)
         return 1

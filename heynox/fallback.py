@@ -1,6 +1,7 @@
 """Fallback for anything no skill covers: hand the task to the Grok CLI agent.
 
-Order: a play/stop-music request runs youtube_play or youtube_stop directly.
+Order: a play/pause/skip-music request runs music_play / music_pause / music_next
+directly (youtube_play / youtube_stop when the music skills are missing).
 A confident skill match (BM25, no-arg skill) also runs directly. Otherwise the
 request is queued as a background job and the call returns at once, so Nox can
 say "this will take a little longer" instead of going quiet. A detached worker
@@ -102,8 +103,8 @@ def enqueue(task: str, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) ->
 
 
 async def ask_grok(task: str, library: Library, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) -> SkillResult:
-    intent = match_media(task)
-    if intent and intent[0] in library.skills:
+    intent = match_media(task, available=library.skills)
+    if intent:
         name, args = intent
         log(f"intent match for {task!r}: {name} {args}")
         return await asyncio.to_thread(library.run, name, args)

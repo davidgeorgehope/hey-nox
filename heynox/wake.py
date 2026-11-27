@@ -199,9 +199,10 @@ def prewarm(*, extra_args: list[str]) -> subprocess.Popen:
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def answer(proc: subprocess.Popen, text: str, speech_end: float, *, extra_args: list[str]) -> subprocess.Popen:
+def answer(proc: subprocess.Popen, text: str, speech_end: float, *, extra_args: list[str],
+           vosk: str | None = None) -> subprocess.Popen:
     """Hand the transcript to the waiting conversation (or a fresh one if it died)."""
-    line = (json.dumps({"text": text, "speech_end": round(speech_end, 3)}) + "\n").encode()
+    line = (json.dumps({"text": text, "speech_end": round(speech_end, 3), "vosk": vosk}) + "\n").encode()
     for attempt in (proc, None):
         p = attempt or prewarm(extra_args=extra_args)
         try:
@@ -355,7 +356,7 @@ def main() -> int:
                 if CLIP_DIR:  # debugging only: keep the clips
                     save_wav(Path(CLIP_DIR) / f"{time.strftime('%Y%m%d-%H%M%S')}-{out.kind}.wav", b"".join(clip.chunks))
                 if out.kind == "answer":
-                    session = answer(waiting, out.text, end, extra_args=a.session_args)
+                    session = answer(waiting, out.text, end, extra_args=a.session_args, vosk=det.heard)
                 else:
                     close_stdin(waiting)  # EOF: the waiting conversation closes without a sound
                     if out.kind == "handoff":
