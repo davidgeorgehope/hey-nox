@@ -6,7 +6,7 @@ Say the wake word, then talk. Nox answers in about half a second, runs house ski
 
 ## Wake word
 
-`nox-ear` (Swift) owns the microphone permission, captures the mic and pipes it to `heynox.wake`, which runs a local streaming recogniser (Vosk, small English model, no cloud) and fuzzy-matches "hey Nox" (it hears "hey knocks", "they knox" and so on). On a match it starts a conversation and hands it the last ~2 s of audio plus the live mic, so a run-on "hey Nox, what's the weather" in one breath works with no pause and no chime. A bare "hey Nox" gets "Yes?".
+`nox-ear` (Swift) owns the microphone permission, captures the mic and pipes it to `heynox.wake`, which runs a local streaming recogniser (Vosk, small English model, no cloud) and fuzzy-matches "hey Nox" (it hears "hey knocks", "they knox", and with a request after it, near-misses like "hey dogs play some country music"). On a match it starts a conversation and hands it the last ~2 s of audio plus the live mic, so a run-on "hey Nox, what's the weather" in one breath works with no pause and no chime. A bare "hey Nox" gets "Yes?".
 
 ```sh
 ./install/install.sh
@@ -52,7 +52,7 @@ A skill is any executable with a header in its first lines:
 
 `ask_grok(request)` does this:
 
-1. BM25 search over the skill descriptions. A clear winner that needs no arguments runs straight away.
+1. A play/stop-music request ("play some country music", "play some country and western", "stop the music") runs `youtube_play` or `youtube_stop` directly, with the genre, artist or song as the query. Otherwise BM25 search over the skill descriptions: a clear winner that needs no arguments runs straight away.
 2. Otherwise the request is queued as a background job and `ask_grok` returns at once. Nox says "This'll take a little longer since I haven't learned that skill yet, but I'm on it." and ends the conversation, so the mic goes straight back to the wake word.
 3. A detached worker (`heynox.worker`, up to `HEYNOX_JOB_SLOTS` = 3 at a time, any number queued) runs `grok -p` (default `grok-4.7`, low effort) with the three closest skills as hints. The worker is told to save a parameterized skill when the task is likely to recur and all of its varying inputs can be arguments. The log has `job <id> queued / started / done in N s`.
 4. The answer lands in `~/.config/hey-nox/outbox/`. The wake listener picks it up between conversations and opens a short spoken session (`heynox.voice --announce`) that tells you the result and listens for a reply. If that session can't start, it falls back to xAI TTS, then `say`.

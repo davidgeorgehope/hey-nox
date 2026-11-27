@@ -1,6 +1,7 @@
 """Fallback for anything no skill covers: hand the task to the Grok CLI agent.
 
-Order: a confident skill match (BM25, no-arg skill) runs directly. Otherwise the
+Order: a play/stop-music request runs youtube_play or youtube_stop directly.
+A confident skill match (BM25, no-arg skill) also runs directly. Otherwise the
 request is queued as a background job and the call returns at once, so Nox can
 say "this will take a little longer" instead of going quiet. A detached worker
 (heynox.worker) runs Grok CLI with the closest skills as hints, asks it to save a
@@ -21,6 +22,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from .intents import match_media
 from .skills import Library, SkillResult
 
 GROK_BIN = os.environ.get("HEYNOX_GROK_BIN", str(Path.home() / ".grok/bin/grok"))
@@ -100,6 +102,11 @@ def enqueue(task: str, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) ->
 
 
 async def ask_grok(task: str, library: Library, *, skills_dir: Path, cwd: Path, jobs: Path, log=print) -> SkillResult:
+    intent = match_media(task)
+    if intent and intent[0] in library.skills:
+        name, args = intent
+        log(f"intent match for {task!r}: {name} {args}")
+        return await asyncio.to_thread(library.run, name, args)
     hit = library.confident_match(task)
     if hit:
         log(f"skill cache hit for {task!r}: {hit.name}")
