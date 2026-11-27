@@ -26,7 +26,9 @@ wake: answer 'Hey Knox, play some country and western.' (from stream, vosk 'hey 
 
 `install-wake.sh` only stops the old listener after nox-ear is hearing real audio. Logs: `~/Library/Logs/hey-nox-wake.log` and `hey-nox.log`.
 
-To test the whole chain without a sound, replay a recording at real time (the conversation runs with a simulated mic and speaker):
+To test the wake word without a sound, `tools/wake-replay.sh [--far] "Hey Nox, stop the music" "Hey, not now please"` speaks each phrase with `say`, adds room noise, replays it through the listener with a simulated speaker, and prints what Vosk heard, the transcript, the tool calls and the latencies.
+
+To test the whole chain by hand, replay a recording at real time (the conversation runs with a simulated mic and speaker):
 
 ```sh
 say -o /tmp/p.wav --data-format=LEI16@24000 "Hey Nox, what's the weather"
