@@ -97,7 +97,7 @@ For anything in the house or on this computer, use a skill first. Available skil
 Call run_skill with the skill name and args, using only the argument values the skill lists. For skills that start media (like youtube_play) say a two-word heads-up such as "On it." first, since they take a few seconds. Answer general knowledge yourself, and use web_search or x_search yourself for quick facts, news, sports and weather (the home location is in your persona). Only when a request needs this computer, the owner's files and notes, or real multi-step work that no skill covers, call ask_grok straight away with the full request in plain self-contained words. Don't say anything before calling it: ask_grok returns at once, queues the work in the background, and tells you the exact words to say. The answer is announced out loud later, when the job is done, so after that one sentence call end_conversation.
 
 # Waking
-The conversation starts when someone says "hey Nox", and that phrase is the start of the audio you hear, often followed straight away by the request. Answer the request. If they only said your name, reply "Yes?" and nothing more.
+The conversation starts when someone says "hey Nox". Your first turn is that audio or its transcript, often with the request straight after the name. Answer the request. If they only said your name, reply "Yes?" and nothing more.
 
 # Ending
 This is a wake-word speaker, not a chat. When the exchange is complete (question answered, action confirmed, thanks or goodbye), give your short reply and call end_conversation in the same response. Never call end_conversation without speaking first, unless told to stop listening. Don't ask "anything else?". Only keep the conversation open when you genuinely need an answer, and then end with a clear question."""
@@ -176,6 +176,8 @@ class Session:
         self.after_speech: list[str] = []
         self.reply_text = ""
         self.t_speech_stop: float | None = None
+        self.first_action_from: float | None = None  # end of the wake utterance, until the first tool call
+        self.awaiting_heard = False  # connected early; the wake listener is still transcribing
         self.latencies: list[float] = []
         self.done = asyncio.Event()
         self.end_reason = ""
@@ -199,11 +201,28 @@ class Session:
         }})
 
     def mic_open(self) -> bool:
-        if self.ending:
+        if self.ending or self.awaiting_heard:
             return False
         if BARGE_IN and getattr(self.audio, "vp_active", False):
             return True
         return not (self.audio.speaking or self.response_active) and time.time() >= self.mute_until
+
+    async def await_heard(self) -> None:
+        """Wait for the wake listener's transcript and answer it as the first turn."""
+        self.awaiting_heard, self.deadline = True, float("inf")
+        line = await asyncio.to_thread(sys.stdin.readline)
+        msg = json.loads(line) if line.strip() else None
+        if not msg or not msg.get("text"):
+            log("wake clip was not for Nox; closing")
+            self.finish("not addressed")
+            return
+        log(f"heard (wake clip): {msg['text']!r}")
+        self.t_speech_stop = self.first_action_from = float(msg.get("speech_end") or time.time())
+        await self.send({"type": "conversation.item.create", "item": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": msg["text"]}]}})
+        self.response_active = True
+        await self.send({"type": "response.create"})
+        self.awaiting_heard, self.deadline = False, time.time() + FIRST_TURN_S
 
     async def send_preroll(self, pcm: bytes) -> None:
         """Audio from just before/while the wake phrase was said, as the first thing heard."""
@@ -253,6 +272,9 @@ class Session:
         except json.JSONDecodeError:
             args = {}
         t0 = time.time()
+        if self.first_action_from is not None:
+            log(f"latency: first action ({name}) {t0 - self.first_action_from:.2f}s after end of speech")
+            self.first_action_from = None
         if name == "end_conversation":
             self.ending = True
             await self.send({"type": "conversation.item.create", "item": {
@@ -340,7 +362,7 @@ def announcement(files: list[Path]) -> str:
 
 
 async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool = False,
-              announce: list[Path] | None = None) -> int:
+              announce: list[Path] | None = None, heard_stdin: bool = False) -> int:
     t0 = time.time()
     preroll = Preroll(keep_live=sim is not None) if preroll_stdin else None
     library = Library([REPO / "skills", LOCAL_SKILLS])
@@ -349,7 +371,7 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
         os.environ["HEYNOX_SILENT"] = "1"
         audio = SimulatedAudio(sim, sim_out or Path("/tmp/hey-nox-sim.wav"), log=log, live=preroll.live if preroll else None)
     else:
-        if os.environ.get("HEYNOX_SILENT") != "1" and not preroll and not announce:
+        if os.environ.get("HEYNOX_SILENT") != "1" and not preroll and not announce and not heard_stdin:
             cue(ACK, 0.6)
         audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
                             voice_processing=env("HEYNOX_VP", "0") == "1", log=log)
@@ -366,6 +388,9 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             await session.send_preroll(preroll.take())
         log(f"session up in {time.time() - t0:.2f}s model={MODEL} voice={VOICE} skills={len(library.skills)} "
             f"aec={getattr(audio, 'vp_active', False)} barge_in={BARGE_IN}")
+        tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
+        if heard_stdin:
+            await session.await_heard()
         if announce:
             session.deadline = time.time() + 30
             await session.send({"type": "conversation.item.create", "item": {
@@ -374,14 +399,13 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             session.response_active = True
             await session.send({"type": "response.create"})
             log(f"announcing {len(announce)} finished job(s) by voice")
-        tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
         await session.done.wait()
     finally:
         for task in tasks:
             task.cancel()
         await ws.close()
         await audio.close()
-        if sim is None and os.environ.get("HEYNOX_SILENT") != "1":
+        if sim is None and os.environ.get("HEYNOX_SILENT") != "1" and session.end_reason != "not addressed":
             cue(END_CUE, 0.3)
         for cmd in session.after_speech:
             log(f"after speech: {cmd}")
@@ -403,13 +427,16 @@ def main() -> int:
                    help="start with the wake phrase audio the wake detector writes on stdin")
     p.add_argument("--announce", nargs="+", type=Path, metavar="FILE",
                    help="speak these finished background jobs (outbox files) first, then listen briefly")
+    p.add_argument("--heard-stdin", action="store_true",
+                   help="connect now, then answer the wake utterance's transcript, a JSON line on stdin "
+                        '({"text": ..., "speech_end": epoch}); an empty line or EOF ends quietly')
     p.add_argument("--no-mic", action="store_true", help="simulated mic with no utterances (tests)")
     a = p.parse_args()
     try:
-        return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin, a.announce))
+        return asyncio.run(run([] if a.no_mic and not a.simulate else a.simulate, a.out, a.preroll_stdin, a.announce, a.heard_stdin))
     except Exception as exc:
         log(f"fatal: {exc!r}")
-        if a.simulate is None and not a.no_mic and not a.announce and os.environ.get("HEYNOX_SILENT") != "1":
+        if a.simulate is None and not a.no_mic and not a.announce and not a.heard_stdin and os.environ.get("HEYNOX_SILENT") != "1":
             subprocess.run(["say", "Sorry, my voice connection failed."], check=False)
         return 1
 

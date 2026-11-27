@@ -6,7 +6,18 @@ Say the wake word, then talk. Nox answers in about half a second, runs house ski
 
 ## Wake word
 
-`nox-ear` (Swift) owns the microphone permission, captures the mic and pipes it to `heynox.wake`, which runs a local streaming recogniser (Vosk, small English model, no cloud) and fuzzy-matches "hey Nox" (it hears "hey knocks", "they knox", and with a request after it, near-misses like "hey dogs play some country music"). On a match it starts a conversation and hands it the last ~2 s of audio plus the live mic, so a run-on "hey Nox, what's the weather" in one breath works with no pause and no chime. A bare "hey Nox" gets "Yes?".
+Two stages, the way Alexa and Google do it: a cheap always-on detector, then a strong recogniser on just the utterance that follows.
+
+1. **Candidate (local, always on).** `nox-ear` (Swift) owns the microphone permission and pipes the mic to `heynox.wake`. Two Vosk recognisers (small English model, no cloud) listen. One is restricted to a tiny grammar, `"hey knox"` or `[unk]`, so it says "hey knox" for every way the phrase has been heard, even when free-form Vosk writes "canucks" or "hey not". The free-form one keeps the fuzzy near-miss rules ("hey dogs play some country music") as a fallback.
+2. **Capture.** From just before the utterance started (pre-roll, at least 1.5 s), so a request said in the same breath as "hey Nox" is kept. The audio streams live to xAI speech to text (`grok-voice-transcribe-2.0`, keyterm "Nox"), whose VAD and Smart Turn end-of-turn model say when you stopped talking. A Grok Voice conversation connects at the same time.
+3. **Verify.** If the transcript says "hey Nox", it becomes the conversation's first turn and Nox answers right away. If it doesn't, the whole clip gets a one-shot transcription as a second opinion (the stream sometimes mishears the first word). Still no "hey Nox" means a false candidate: the waiting conversation closes without a sound. With no speech to text at all, the conversation gets the audio instead, as before.
+
+A bare "hey Nox" gets "Yes?" and the mic stays open for the request. The wake log has both what Vosk heard and the final transcript:
+
+```
+wake: candidate (vosk 'hey not', spotter 'hey knox', mic rms 1282); capturing
+wake: answer 'Hey Knox, play some country and western.' (from stream, vosk 'hey not play some country and western', 5.6s clip, decided 0.62s after end of speech)
+```
 
 ```sh
 ./install/install.sh
@@ -25,7 +36,7 @@ say -o /tmp/p.wav --data-format=LEI16@24000 "Hey Nox, what's the weather"
 
 ## How a conversation works
 
-1. The wake detector runs `install/hey-nox --once --preroll-stdin` (one process per conversation). You can also run it directly from any other wake listener.
+1. The wake detector runs `install/hey-nox --once --heard-stdin` (one process per conversation) as soon as it has a candidate, then writes the transcript as a JSON line, or closes stdin if it wasn't for Nox. `--preroll-stdin` takes wake audio instead, for any other wake listener.
 2. `nox-audio` (Swift, `AVAudioEngine` voice processing) captures the mic with echo cancellation and plays Nox's voice. If voice processing can't start, it falls back to plain capture.
 3. The mic is closed while Nox talks and for 0.35 s after, so Nox can't answer itself. Set `HEYNOX_BARGE_IN=1` to keep the mic open over echo cancellation and let people interrupt.
 4. Grok Voice (`grok-voice-3.0`, server VAD) hears the request and either answers, uses `web_search` / `x_search`, calls `run_skill`, or calls `ask_grok`.
@@ -110,6 +121,10 @@ Set these in `~/.config/hey-nox/env` as `KEY=value` lines, or in the environment
 | `HEYNOX_VP` | `0` | `1` turns on macOS voice processing (echo cancellation, noise suppression) on the mic |
 | `HEYNOX_BARGE_IN` | `0` | `1` lets you talk over Nox (needs echo cancellation) |
 | `HEYNOX_FOLLOWUP_S` | `6` | Follow-up window after a reply |
+| `HEYNOX_MIN_PREROLL_S` | `1.5` | Least audio from before the wake candidate that goes to speech to text |
+| `HEYNOX_MAX_CAPTURE_S` | `10` | Longest request after the candidate |
+| `HEYNOX_VOSK_GRACE_S` | `0.5` | How long to wait for the stream's end of turn after Vosk heard the end |
+| `HEYNOX_CLIP_DIR` | | Debugging only: save every wake clip here as a wav |
 
 Put a `persona.md` in `~/.config/hey-nox/` to set the personality and household facts. `persona.example.md` shows the format.
 
