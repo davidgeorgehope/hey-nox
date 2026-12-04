@@ -231,7 +231,7 @@ def describe(r: dict) -> str:
     if k == "repeat":
         return f"{ts} repeat {r['request']} -> previous {r['of']} {r.get('previous')!r} ({r.get('reason')}, {r.get('gap_s')}s later): {r.get('transcript')!r}"
     if k == "voice_error":
-        return f"{ts} voice_error {r.get('request')}: {r.get('error', '')[:200]}"
+        return f"{ts} voice_error {r.get('request')}: {(r.get('reason') + ': ' if r.get('reason') else '') + r.get('error', '')[:200]}"
     if k == "job":
         return f"{ts} job {r.get('job')} failed: {r.get('task', '')[:100]!r} {r.get('result', '')[:120]!r}"
     return json.dumps(r)

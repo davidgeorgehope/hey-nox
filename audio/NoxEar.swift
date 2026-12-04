@@ -8,6 +8,7 @@
 //
 // usage: nox-ear <repo dir> [python]
 import AVFoundation
+import AudioToolbox
 import Foundation
 
 setvbuf(stdout, nil, _IONBF, 0)
@@ -72,13 +73,49 @@ let rate = 24000.0
 let outFmt = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: rate, channels: 1, interleaved: true)!
 var engine = AVAudioEngine()
 
+var micState = MicStateTracker()
+
+/// Log and record (once per state change) why there is no capture; retry later instead of crashing.
+func micUnavailable(_ state: String, _ detail: String) {
+    if micState.changed(state) {
+        log("MIC UNAVAILABLE (\(state)): \(detail); retrying every \(Int(micRetrySeconds)) s")
+        recordVoiceError(state, detail)
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + micRetrySeconds) { startEngine() }
+}
+
+func recordVoiceError(_ reason: String, _ detail: String) {
+    let path = ProcessInfo.processInfo.environment["HEYNOX_OUTCOMES"] ?? home + "/.local/state/hey-nox/outcomes.jsonl"
+    let iso = ISO8601DateFormatter(); iso.timeZone = TimeZone.current
+    let rec: [String: Any] = ["ts": iso.string(from: Date()), "kind": "voice_error", "request": NSNull(),
+                              "reason": reason, "error": "nox-ear: \(reason): \(detail)"]
+    guard let d = try? JSONSerialization.data(withJSONObject: rec), var line = String(data: d, encoding: .utf8) else { return }
+    line += "\n"
+    try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    if let h = FileHandle(forWritingAtPath: path) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+    else { try? line.write(toFile: path, atomically: false, encoding: .utf8) }
+}
+
 func startEngine() {
+    let devices = allInputDevices()
+    guard let mic = MicPolicy.pick(devices, defaultID: defaultInputDeviceID()) else {
+        let seen = devices.map { "\($0.name) [\($0.transport)]" }.joined(separator: ", ")
+        micUnavailable("no usable microphone", "only virtual or no input devices (\(seen.isEmpty ? "none" : seen))")
+        return
+    }
     engine = AVAudioEngine()
     let input = engine.inputNode
+    // Pin the engine to the real mic even when the system default input is a virtual device (Zoom, Teams).
+    if let unit = input.audioUnit {
+        var dev = mic.id
+        let st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, UInt32(MemoryLayout<UInt32>.size))
+        if st != 0 { log("could not select \(mic.name) (status \(st)); using system default input") }
+    }
     let inFmt = input.outputFormat(forBus: 0)
-    guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else {
-        log("no input device; retrying in 5 s")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { startEngine() }
+    let hwFmt = input.inputFormat(forBus: 0)
+    guard MicPolicy.formatsMatch(inRate: hwFmt.sampleRate, inChannels: Int(hwFmt.channelCount),
+                                 outRate: inFmt.sampleRate, outChannels: Int(inFmt.channelCount)) else {
+        micUnavailable("input format mismatch", "\(mic.name): input \(hwFmt.sampleRate) Hz x\(hwFmt.channelCount) vs tap \(inFmt.sampleRate) Hz x\(inFmt.channelCount)")
         return
     }
     let monoIn = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inFmt.sampleRate, channels: 1, interleaved: false)!
@@ -105,10 +142,12 @@ func startEngine() {
     }
     do {
         engine.prepare(); try engine.start()
-        log("capturing \(inFmt.sampleRate) Hz x\(inFmt.channelCount)")
+        _ = micState.changed("capturing")
+        log("capturing \(inFmt.sampleRate) Hz x\(inFmt.channelCount) from \(mic.name) [\(mic.transport)]")
     } catch {
-        log("engine start failed: \(error); retrying in 5 s")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { input.removeTap(onBus: 0); startEngine() }
+        log("engine start failed: \(error); retrying in \(Int(micRetrySeconds)) s")
+        engine.stop()
+        micUnavailable("engine start failed", "\(error)")
     }
 }
 

@@ -46,6 +46,11 @@ func startEngine(voiceProcessing: Bool) -> String? {
     engine.connect(player, to: engine.mainMixerNode, format: playFmt)
     let inFmt = input.outputFormat(forBus: 0)
     guard inFmt.sampleRate > 0, inFmt.channelCount > 0 else { return "no input device" }
+    let hwFmt = input.inputFormat(forBus: 0)
+    guard MicPolicy.formatsMatch(inRate: hwFmt.sampleRate, inChannels: Int(hwFmt.channelCount),
+                                 outRate: inFmt.sampleRate, outChannels: Int(inFmt.channelCount)) else {
+        return "input format mismatch: input \(hwFmt.sampleRate) Hz x\(hwFmt.channelCount) vs tap \(inFmt.sampleRate) Hz x\(inFmt.channelCount)"
+    }
     let monoIn = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: inFmt.sampleRate, channels: 1, interleaved: false)!
     guard let conv = AVAudioConverter(from: monoIn, to: outFmt) else { return "no converter from \(inFmt)" }
     input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(inFmt.sampleRate / 20), format: inFmt) { buf, _ in
