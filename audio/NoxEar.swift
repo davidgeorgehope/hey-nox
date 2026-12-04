@@ -30,9 +30,8 @@ func log(_ s: String) {
 let status = AVCaptureDevice.authorizationStatus(for: .audio)
 log("microphone authorization status \(status.rawValue) (0 ask, 2 denied, 3 allowed)")
 if status == .notDetermined {
-    let sem = DispatchSemaphore(value: 0)
-    AVCaptureDevice.requestAccess(for: .audio) { ok in log("microphone access prompt answered: \(ok)"); sem.signal() }
-    sem.wait()
+    // Do not block on the prompt: the retry loop in startEngine() picks the answer up and reports the wait.
+    AVCaptureDevice.requestAccess(for: .audio) { ok in log("microphone access prompt answered: \(ok)") }
 }
 
 var child: Process?
@@ -97,6 +96,12 @@ func recordVoiceError(_ reason: String, _ detail: String) {
 }
 
 func startEngine() {
+    let auth = AVCaptureDevice.authorizationStatus(for: .audio)
+    if auth == .notDetermined || auth == .denied || auth == .restricted {
+        micUnavailable("microphone permission \(auth == .notDetermined ? "pending" : "denied")",
+                       "allow nox-ear under System Settings > Privacy & Security > Microphone (authorization status \(auth.rawValue))")
+        return
+    }
     let devices = allInputDevices()
     guard let mic = MicPolicy.pick(devices, defaultID: defaultInputDeviceID()) else {
         let seen = devices.map { "\($0.name) [\($0.transport)]" }.joined(separator: ", ")
