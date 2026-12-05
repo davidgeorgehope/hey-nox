@@ -80,7 +80,9 @@ func micUnavailable(_ state: String, _ detail: String) {
         log("MIC UNAVAILABLE (\(state)): \(detail); retrying every \(Int(micRetrySeconds)) s")
         recordVoiceError(state, detail)
     }
-    DispatchQueue.main.asyncAfter(deadline: .now() + micRetrySeconds) { startEngine() }
+    if restartPending { return }
+    restartPending = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + micRetrySeconds) { restartPending = false; startEngine() }
 }
 
 func recordVoiceError(_ reason: String, _ detail: String) {
@@ -95,7 +97,36 @@ func recordVoiceError(_ reason: String, _ detail: String) {
     else { try? line.write(toFile: path, atomically: false, encoding: .utf8) }
 }
 
+/// Last time the tap delivered a buffer (guarded by childLock), and the restart bookkeeping (main queue only).
+var lastBuffer = Date.distantPast
+var configObserver: NSObjectProtocol?
+var restartPending = false
+var throttle = RestartThrottle()
+var capturing = false
+
+/// Tear the running engine down and start a fresh one, at most once at a time and throttled,
+/// so a burst of configuration changes cannot fan out into many engines.
+func scheduleRestart(_ why: String) {
+    if restartPending { return }
+    restartPending = true
+    let delay = throttle.delay(now: Date().timeIntervalSince1970)
+    log("\(why); restarting capture in \(delay) s")
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+        restartPending = false
+        startEngine()
+    }
+}
+
+func stopEngine() {
+    capturing = false
+    guard let o = configObserver else { return }  // no tap was installed on the current engine
+    NotificationCenter.default.removeObserver(o); configObserver = nil
+    engine.inputNode.removeTap(onBus: 0)
+    engine.stop()
+}
+
 func startEngine() {
+    stopEngine()
     let auth = AVCaptureDevice.authorizationStatus(for: .audio)
     if auth == .notDetermined || auth == .denied || auth == .restricted {
         micUnavailable("microphone permission \(auth == .notDetermined ? "pending" : "denied")",
@@ -103,15 +134,17 @@ func startEngine() {
         return
     }
     let devices = allInputDevices()
-    guard let mic = MicPolicy.pick(devices, defaultID: defaultInputDeviceID()) else {
+    let defaultID = defaultInputDeviceID()
+    guard let mic = MicPolicy.pick(devices, defaultID: defaultID) else {
         let seen = devices.map { "\($0.name) [\($0.transport)]" }.joined(separator: ", ")
         micUnavailable("no usable microphone", "only virtual or no input devices (\(seen.isEmpty ? "none" : seen))")
         return
     }
     engine = AVAudioEngine()
     let input = engine.inputNode
-    // Pin the engine to the real mic even when the system default input is a virtual device (Zoom, Teams).
-    if let unit = input.audioUnit {
+    // Pin the engine to the real mic only when the system default input is something else (Zoom, Teams).
+    // Setting it when it is already the default fires a configuration change, which restarted capture in a loop.
+    if MicPolicy.needsDeviceOverride(picked: mic, defaultID: defaultID), let unit = input.audioUnit {
         var dev = mic.id
         let st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, UInt32(MemoryLayout<UInt32>.size))
         if st != 0 { log("could not select \(mic.name) (status \(st)); using system default input") }
@@ -138,23 +171,39 @@ func startEngine() {
         }
         guard ob.frameLength > 0 else { return }
         let data = Data(bytes: ob.int16ChannelData![0], count: Int(ob.frameLength) * 2)
-        childLock.lock(); let h = childIn; childLock.unlock()
+        childLock.lock(); let h = childIn; lastBuffer = Date(); childLock.unlock()
         try? h?.write(contentsOf: data)
     }
-    NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
-        log("audio configuration changed; restarting capture")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { engine.inputNode.removeTap(onBus: 0); engine.stop(); startEngine() }
+    let mine = engine
+    configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: mine, queue: .main) { _ in
+        guard mine === engine else { return }  // a stale engine's change is not ours to act on
+        scheduleRestart("audio configuration changed")
     }
     do {
         engine.prepare(); try engine.start()
+        childLock.lock(); lastBuffer = Date(); childLock.unlock()
+        capturing = true
         _ = micState.changed("capturing")
         log("capturing \(inFmt.sampleRate) Hz x\(inFmt.channelCount) from \(mic.name) [\(mic.transport)]")
     } catch {
         log("engine start failed: \(error); retrying in \(Int(micRetrySeconds)) s")
-        engine.stop()
+        stopEngine()
         micUnavailable("engine start failed", "\(error)")
     }
 }
+
+/// Watchdog: an engine that says it is capturing but delivers no audio is a deaf Nox. Record it and restart.
+func checkStall() {
+    guard capturing, !restartPending else { return }
+    childLock.lock(); let last = lastBuffer; childLock.unlock()
+    if MicPolicy.isStalled(lastBuffer: last.timeIntervalSince1970, now: Date().timeIntervalSince1970) {
+        let gap = Int(Date().timeIntervalSince(last))
+        if micState.changed("mic stalled") { recordVoiceError("mic stalled", "no audio from the microphone for \(gap) s while capturing") }
+        capturing = false
+        scheduleRestart("no audio for \(gap) s")
+    }
+}
+Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in checkStall() }
 
 signal(SIGTERM) { _ in child?.terminate(); exit(0) }
 startChild()
