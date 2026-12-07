@@ -36,7 +36,7 @@ from pathlib import Path
 
 from vosk import KaldiRecognizer, Model, SetLogLevel
 
-from . import fallback, stt, voice
+from . import fallback, model as vmodel, stt, voice
 from .wakeword import SPOT_GRAMMAR, heard_request, is_wake, spotted
 
 RATE = 24000
@@ -46,7 +46,7 @@ PREROLL_S = float(os.environ.get("HEYNOX_PREROLL_S", "10"))  # ring size; the ha
 LEAD_S = float(os.environ.get("HEYNOX_LEAD_S", "0.8"))  # speech starts a little before Vosk's first partial
 FEED_S = float(os.environ.get("HEYNOX_FEED_S", "6"))
 REFRACTORY_S = float(os.environ.get("HEYNOX_REFRACTORY_S", "1.0"))
-MODEL_DIR = Path(os.environ.get("HEYNOX_VOSK_MODEL", Path.home() / ".cache/hey-nox/vosk-model-small-en-us-0.15"))
+FAIL_BACKOFF_S = float(os.environ.get("HEYNOX_WAKE_FAIL_BACKOFF_S", "60"))  # on a startup failure, before exiting
 STATUS = Path(os.environ.get("HEYNOX_STATUS", voice.CONFIG / "wake.status"))
 LAUNCHER = voice.REPO / "install/hey-nox"
 SESSION_MAX_S = float(os.environ.get("HEYNOX_SESSION_KILL_S", voice.MAX_S + 60))
@@ -273,19 +273,57 @@ def announce_fallback(files: list[Path]) -> None:
             subprocess.run(["say", text], check=False)
 
 
+def drain(src, stop: threading.Event) -> threading.Thread:
+    """Read and discard the mic feed until stop is set, so nox-ear's pipe writes never block."""
+    def run():
+        while not stop.is_set():
+            if not src.read(CHUNK):
+                return
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def load_model(src, from_stdin: bool) -> Model | None:
+    """Find (or fetch) and load the Vosk model. On failure: log it, record a rate-limited
+    voice_error, and keep draining the mic feed for FAIL_BACKOFF_S so nox-ear restarts us
+    about once a minute instead of every 3 s. Returns None on failure."""
+    stop = threading.Event()
+    if from_stdin:
+        drain(src, stop)
+    try:
+        d = vmodel.ensure(log=voice.log)
+        m = Model(str(d))
+        vmodel.clear_outage()
+        return m
+    except Exception as exc:
+        reason = "vosk model unavailable" if isinstance(exc, vmodel.ModelError) else "vosk model failed to load"
+        voice.log(f"wake: CANNOT START: {reason}: {exc}; exiting in {FAIL_BACKOFF_S:.0f} s")
+        try:
+            vmodel.record_outage(reason, str(exc))
+        except Exception as e2:
+            voice.log(f"wake: could not record outage: {e2!r}")
+        time.sleep(FAIL_BACKOFF_S)
+        return None
+    finally:
+        stop.set()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", help="read a raw PCM16 24 kHz file instead of stdin (tests)")
     ap.add_argument("--session-args", nargs=argparse.REMAINDER, default=[], help="extra args for the session")
     a = ap.parse_args()
     SetLogLevel(-1)
-    model = Model(str(MODEL_DIR))
+    src = open(a.input, "rb") if a.input else sys.stdin.buffer
+    model = load_model(src, from_stdin=not a.input)
+    if model is None:
+        return 1
     det = Detector(model)
     spot = Spotter(model)
     pool = concurrent.futures.ThreadPoolExecutor(1)
     clip: Clip | None = None
     waiting: subprocess.Popen | None = None  # the conversation connecting while the clip is transcribed
-    src = open(a.input, "rb") if a.input else sys.stdin.buffer
     ring: collections.deque[bytes] = collections.deque(maxlen=int(PREROLL_S * 10))
     session: subprocess.Popen | None = None
     announcing: list[Path] = []  # outbox files the running session is delivering
@@ -293,7 +331,7 @@ def main() -> int:
     quiet_until = 0.0
     peak, last_beat, last_status, last_outbox = 0.0, time.time(), 0.0, 0.0
     sessions = 0
-    voice.log(f"wake: listening (model {MODEL_DIR.name})")
+    voice.log(f"wake: listening (model {vmodel.NAME})")
     replay_at = time.time()
     while True:
         chunk = src.read(CHUNK)

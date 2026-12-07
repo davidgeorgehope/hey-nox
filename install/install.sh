@@ -20,14 +20,11 @@ build_swift audio/NoxEar.swift build/nox-ear -Xlinker -sectcreate -Xlinker __TEX
 # NoxMusic holds the Music Automation + Accessibility grants: only build it when missing,
 # since an ad-hoc rebuild means granting both again (music/build.sh to force).
 [[ -d build/NoxMusic.app ]] || music/build.sh
-MODEL="$HOME/.cache/hey-nox/vosk-model-small-en-us-0.15"
-if [[ ! -d "$MODEL" ]]; then
-  mkdir -p "${MODEL:h}"
-  curl -fsSL -o "${MODEL:h}/m.zip" https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
-  unzip -q -o "${MODEL:h}/m.zip" -d "${MODEL:h}" && rm "${MODEL:h}/m.zip"
-fi
 [[ -d .venv ]] || python3 -m venv .venv
 .venv/bin/pip install -q -r requirements.txt
+# The Vosk model lives in ~/.local/share/hey-nox (not ~/.cache, which gets cleaned); the wake
+# listener also re-fetches it by itself if it goes missing.
+.venv/bin/python -c "from heynox import model; print(model.ensure())"
 CONF="${HEYNOX_CONFIG:-$HOME/.config/hey-nox}"
 mkdir -p "$CONF/skills"
 chmod 700 "$CONF"

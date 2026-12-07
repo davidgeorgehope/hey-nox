@@ -159,6 +159,8 @@ Set these in `~/.config/hey-nox/env` as `KEY=value` lines, or in the environment
 | `HEYNOX_MIN_PREROLL_S` | `1.5` | Least audio from before the wake candidate that goes to speech to text |
 | `HEYNOX_MAX_CAPTURE_S` | `10` | Longest request after the candidate |
 | `HEYNOX_VOSK_GRACE_S` | `0.5` | How long to wait for the stream's end of turn after Vosk heard the end |
+| `HEYNOX_VOSK_MODEL` | `~/.local/share/hey-nox/vosk-model-small-en-us-0.15` | Pin a Vosk model dir (never fetched). Unset, a missing model is moved from the old `~/.cache` spot or downloaded again |
+| `HEYNOX_WAKE_FAIL_BACKOFF_S` | `60` | If the listener can't start (no model), it records a `voice_error` (at most hourly) and waits this long before exiting, so nox-ear restarts it about once a minute |
 | `HEYNOX_CLIP_DIR` | | Debugging only: save every wake clip here as a wav |
 
 Put a `persona.md` in `~/.config/hey-nox/` to set the personality and household facts. `persona.example.md` shows the format.
