@@ -37,7 +37,7 @@ from pathlib import Path
 from vosk import KaldiRecognizer, Model, SetLogLevel
 
 from . import fallback, model as vmodel, stt, voice
-from .wakeword import SPOT_GRAMMAR, heard_request, is_wake, spotted
+from .wakeword import SPOT_GRAMMAR, addressed, heard_request, is_wake, spotted
 
 RATE = 24000
 CHUNK = RATE // 10 * 2  # 100 ms
@@ -177,6 +177,36 @@ class Clip:
                 return Outcome("handoff")
             return Outcome("ignore", self.stream.text, "stream", self.stream.end_s)
         return Outcome("answer" if heard_request(t.text) is not None else "ignore", t.text, "clip", t.end_s)
+
+
+WAKE_LEAD_S = 0.2  # keep a little audio before "hey" so the word is not clipped
+
+
+def from_wake(model: Model, chunks: list[bytes]) -> list[bytes]:
+    """The handoff audio (no speech to text available) cut to start at the spotted "hey Nox".
+
+    The grammar spotter's word times locate the phrase; if it is not found the audio is kept whole.
+    """
+    pcm = b"".join(chunks)
+    try:
+        rec = KaldiRecognizer(model, RATE, SPOT_GRAMMAR)
+        rec.SetWords(True)
+        words: list[dict] = []
+        for i in range(0, len(pcm), CHUNK):
+            if rec.AcceptWaveform(pcm[i:i + CHUNK]):
+                words += json.loads(rec.Result()).get("result", [])
+        words += json.loads(rec.FinalResult()).get("result", [])
+    except Exception as exc:  # noqa: BLE001
+        voice.log(f"wake: could not locate the wake phrase in the handoff audio ({exc!r})")
+        return chunks
+    for w1, w2 in zip(words, words[1:]):
+        if w1["word"] == "hey" and w2["word"] in ("knox", "knocks"):
+            start = max(0.0, float(w1["start"]) - WAKE_LEAD_S)
+            cut = int(start / CHUNK_S)
+            if cut:
+                voice.log(f"wake: handoff audio trimmed to {start:.1f}s, at the wake phrase")
+            return chunks[cut:]
+    return chunks
 
 
 def save_wav(path: Path, pcm: bytes) -> None:
@@ -394,11 +424,14 @@ def main() -> int:
                 if CLIP_DIR:  # debugging only: keep the clips
                     save_wav(Path(CLIP_DIR) / f"{time.strftime('%Y%m%d-%H%M%S')}-{out.kind}.wav", b"".join(clip.chunks))
                 if out.kind == "answer":
-                    session = answer(waiting, out.text, end, extra_args=a.session_args, vosk=det.heard)
+                    said = addressed(out.text)  # from "hey Nox" on; earlier chatter is dropped
+                    if said != out.text:
+                        voice.log(f"wake: forwarding {said!r}")
+                    session = answer(waiting, said, end, extra_args=a.session_args, vosk=det.heard)
                 else:
                     close_stdin(waiting)  # EOF: the waiting conversation closes without a sound
                     if out.kind == "handoff":
-                        session = run_session(clip.chunks, extra_args=a.session_args)
+                        session = run_session(from_wake(model, clip.chunks), extra_args=a.session_args)
                 if session is not None:
                     session_started = time.time(); sessions += 1
                 clip = waiting = None
