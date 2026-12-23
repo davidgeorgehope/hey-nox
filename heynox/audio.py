@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import struct
 import subprocess
 import tempfile
@@ -21,14 +22,25 @@ RATE = 24000
 CHUNK = RATE // 10 * 2  # 100 ms of PCM16 mono
 
 
+DEFAULT_START_TIMEOUT_S = 15.0
+
+
 class HelperAudio:
-    def __init__(self, helper: Path, *, voice_processing: bool = True, log=print):
+    def __init__(self, helper: Path, *, voice_processing: bool = True, log=print,
+                 start_timeout: float | None = None):
         self.helper, self.vp, self.log = helper, voice_processing, log
+        if start_timeout is None:
+            try:
+                start_timeout = float(os.environ.get("HEYNOX_AUDIO_START_TIMEOUT_S", DEFAULT_START_TIMEOUT_S))
+            except ValueError:
+                start_timeout = DEFAULT_START_TIMEOUT_S
+        self.start_timeout = start_timeout
         self.proc: asyncio.subprocess.Process | None = None
         self.drained = asyncio.Event()
         self.drained.set()
         self.ready = asyncio.Event()
         self.vp_active = False
+        self._last_error: str | None = None
         self._events_task: asyncio.Task | None = None
 
     @property
@@ -37,14 +49,39 @@ class HelperAudio:
 
     async def start(self) -> None:
         args = [str(self.helper)] + ([] if self.vp else ["--no-vp"])
+        self._last_error = None
         self.proc = await asyncio.create_subprocess_exec(
             *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE)
         self._events_task = asyncio.create_task(self._events())
+        ready_task = asyncio.create_task(self.ready.wait())
+        exit_task = asyncio.create_task(self.proc.wait())
         try:
-            await asyncio.wait_for(self.ready.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            raise RuntimeError("nox-audio helper did not start")
+            done, pending = await asyncio.wait(
+                {ready_task, exit_task}, timeout=self.start_timeout,
+                return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            if ready_task in done:
+                return
+            if exit_task in done:
+                # Let _events drain any final error line emitted just before exit.
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._events_task), timeout=0.2)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    pass
+                rc = exit_task.result()
+                detail = f": {self._last_error}" if self._last_error else ""
+                await self.close()
+                raise RuntimeError(f"nox-audio helper exited ({rc}) before ready{detail}")
+            detail = f": {self._last_error}" if self._last_error else ""
+            await self.close()
+            raise RuntimeError(f"nox-audio helper did not start within {self.start_timeout:g}s{detail}")
+        except asyncio.CancelledError:
+            ready_task.cancel()
+            exit_task.cancel()
+            await self.close()
+            raise
 
     async def _events(self) -> None:
         assert self.proc and self.proc.stderr
@@ -52,7 +89,10 @@ class HelperAudio:
             try:
                 ev = json.loads(raw)
             except ValueError:
-                self.log(f"nox-audio: {raw.decode(errors='replace').strip()}")
+                text = raw.decode(errors="replace").strip()
+                if text:
+                    self._last_error = text
+                self.log(f"nox-audio: {text}")
                 continue
             kind = ev.get("ev")
             if kind == "ready":
@@ -62,8 +102,11 @@ class HelperAudio:
             elif kind == "drained":
                 self.drained.set()
             elif kind == "error":
-                self.log(f"nox-audio error: {ev.get('msg')}")
-                if "voice processing" in str(ev.get("msg")):
+                msg = ev.get("msg")
+                if msg:
+                    self._last_error = str(msg)
+                self.log(f"nox-audio error: {msg}")
+                if "voice processing" in str(msg):
                     self.vp = False
 
     async def frames(self):

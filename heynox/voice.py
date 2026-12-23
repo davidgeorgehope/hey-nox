@@ -209,11 +209,13 @@ class Session:
             return True
         return not (self.audio.speaking or self.response_active) and time.time() >= self.mute_until
 
-    async def await_heard(self) -> None:
+    async def await_heard(self, heard_future: asyncio.Future | None = None) -> None:
         """Wait for the wake listener's transcript and answer it as the first turn."""
         self.awaiting_heard, self.deadline = True, float("inf")
-        line = await asyncio.to_thread(sys.stdin.readline)
-        msg = json.loads(line) if line.strip() else None
+        if heard_future is not None:
+            msg = await heard_future
+        else:
+            msg = await _start_heard_reader()
         if not msg or not msg.get("text"):
             log("wake clip was not for Nox; closing")
             self.finish("not addressed")
@@ -374,6 +376,75 @@ def announcement(files: list[Path]) -> str:
             "like \"Okay, about that...\". Then call end_conversation in the same response, unless you need an answer.")
 
 
+def _start_heard_reader(stream=None) -> asyncio.Future:
+    """Read one JSON transcript line from stdin on a daemon thread so early exit never blocks shutdown."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    src = sys.stdin if stream is None else stream
+
+    def reader() -> None:
+        try:
+            line = src.readline()
+            msg = json.loads(line) if line and line.strip() else None
+        except Exception:  # noqa: BLE001
+            msg = None
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(lambda: None if fut.done() else fut.set_result(msg))
+
+    threading.Thread(target=reader, daemon=True).start()
+    return fut
+
+
+async def _startup_with_heard(connect_coro, audio, *, stream=None) -> tuple[object | None, asyncio.Future]:
+    """Connect and start audio while watching stdin for early cancellation of a speculative prewarm."""
+    heard_fut = _start_heard_reader(stream)
+    connect_task = asyncio.ensure_future(connect_coro)
+    audio_task = asyncio.create_task(audio.start())
+
+    async def cleanup_startup() -> None:
+        for t in (connect_task, audio_task):
+            if not t.done():
+                t.cancel()
+        results = await asyncio.gather(connect_task, audio_task, return_exceptions=True)
+        ws_res = results[0]
+        if ws_res is not None and not isinstance(ws_res, BaseException) and hasattr(ws_res, "close"):
+            try:
+                await ws_res.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await audio.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    startup = {connect_task, audio_task}
+    while any(not t.done() for t in startup):
+        pending = {t for t in startup if not t.done()}
+        if not heard_fut.done():
+            pending.add(heard_fut)
+        done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if heard_fut.done():
+            msg = heard_fut.result()
+            if not msg or not msg.get("text"):
+                await cleanup_startup()
+                return None, heard_fut
+        for t in done & startup:
+            if t.exception() is not None:
+                await cleanup_startup()
+                # If stdin already closed with no wake text right as startup failed, treat as cancelled.
+                if heard_fut.done():
+                    msg = heard_fut.result()
+                    if not msg or not msg.get("text"):
+                        return None, heard_fut
+                raise t.exception()
+    if heard_fut.done():
+        msg = heard_fut.result()
+        if not msg or not msg.get("text"):
+            await cleanup_startup()
+            return None, heard_fut
+    return connect_task.result(), heard_fut
+
+
 async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool = False,
               announce: list[Path] | None = None, heard_stdin: bool = False) -> int:
     t0 = time.time()
@@ -391,7 +462,14 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
     connect = websockets.connect(f"wss://api.x.ai/v1/realtime?model={MODEL}",
                                  additional_headers={"Authorization": f"Bearer {key}"},
                                  max_size=16 * 1024 * 1024, close_timeout=1)
-    ws, _ = await asyncio.gather(connect, audio.start())
+    heard_future: asyncio.Future | None = None
+    if heard_stdin:
+        ws, heard_future = await _startup_with_heard(connect, audio)
+        if ws is None:
+            log("wake clip was not for Nox; closing")
+            return 0
+    else:
+        ws, _ = await asyncio.gather(connect, audio.start())
     mode = "simulate" if sim is not None else "announce" if announce else "wake" if heard_stdin else "handoff"
     rec = outcomes.Recorder(mode, skill_dirs=[REPO / "skills", LOCAL_SKILLS])
     session = Session(ws, audio, library, rec)
@@ -405,7 +483,7 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             f"aec={getattr(audio, 'vp_active', False)} barge_in={BARGE_IN}")
         tasks = [asyncio.create_task(c) for c in (session.receive(), session.pump_mic(), session.watch_playback())]
         if heard_stdin:
-            await session.await_heard()
+            await session.await_heard(heard_future)
         if announce:
             session.deadline = time.time() + 30
             await session.send({"type": "conversation.item.create", "item": {
