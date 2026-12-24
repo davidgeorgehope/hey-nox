@@ -173,16 +173,16 @@ Put a `persona.md` in `~/.config/hey-nox/` to set the personality and household 
 
 ## Tapo room prototype (kitchen)
 
- listens for "Hey Nox" on the kitchen Tapo camera microphone.
-It reads the camera audio from the local go2rtc restream (, PCMA 8 kHz),
+`com.heynox.tapo-room` listens for "Hey Nox" on the kitchen Tapo camera microphone.
+It reads the camera audio from the local go2rtc restream (`rtsp://127.0.0.1:8080/kitchen`, PCMA 8 kHz),
 which ffmpeg turns into 24 kHz mono PCM, and reconnects if the stream stalls.
 It runs the same local Vosk wake word and the same speech-to-text check as the USB-mic listener.
 
 When a wake is confirmed, a short chime plays on the kitchen camera speaker. The transcript then goes to the
-normal conversation (2026-12-24 18:24:15 wake clip was not for Nox; closing), started with .
+normal conversation (`install/hey-nox --once --heard-stdin`), started with `HEYNOX_TAPO_ROOM=kitchen`.
 That makes replies play on the kitchen camera speaker, and makes follow-up listening use the kitchen camera mic
 (sent over a unix socket). Both use the camera-speakers module from nox-cam, and both respect the house announcement mutes.
 While the chime or a reply is playing, and for 0.8 s after, the camera audio is replaced with silence so Nox does not hear itself.
 
-Logs: . Status: .
-The plist is . LaunchAgents cannot read  (macOS privacy), so runtime files stay under .
+Logs: `~/Library/Logs/hey-nox-tapo.log`. Status: `~/.config/hey-nox/tapo-room/kitchen/status.json`.
+The plist is `install/com.heynox.tapo-room.plist`. LaunchAgents cannot read `/Volumes/Work` (macOS privacy), so runtime files stay under `~/.config/hey-nox`.
