@@ -352,6 +352,9 @@ class Session:
                 asyncio.create_task(self.handle_tool(ev.get("name", ""), ev.get("call_id", ""), ev.get("arguments", "")))
             elif t == "response.done":
                 self.response_active = False
+                end_utterance = getattr(self.audio, "end_utterance", None)
+                if end_utterance:
+                    end_utterance()
                 if not self.audio.speaking and not self.tools_in_flight and not self.ending:
                     self.deadline = time.time() + FOLLOWUP_S
             elif t == "error":
@@ -457,8 +460,13 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
     else:
         if os.environ.get("HEYNOX_SILENT") != "1" and not preroll and not announce and not heard_stdin:
             cue(ACK, 0.6)
-        audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
-                            voice_processing=env("HEYNOX_VP", "0") == "1", log=log)
+        tapo_room = os.environ.get("HEYNOX_TAPO_ROOM", "").strip()
+        if tapo_room:  # room prototype: camera mic in, camera speaker out
+            from .tapo_audio import TapoRoomAudio
+            audio = TapoRoomAudio(tapo_room, log=log)
+        else:
+            audio = HelperAudio(Path(env("HEYNOX_AUDIO_HELPER", str(REPO / "build/nox-audio"))),
+                                voice_processing=env("HEYNOX_VP", "0") == "1", log=log)
     connect = websockets.connect(f"wss://api.x.ai/v1/realtime?model={MODEL}",
                                  additional_headers={"Authorization": f"Bearer {key}"},
                                  max_size=16 * 1024 * 1024, close_timeout=1)
@@ -502,7 +510,8 @@ async def run(sim: list[str] | None, sim_out: Path | None, preroll_stdin: bool =
             task.cancel()
         await ws.close()
         await audio.close()
-        if sim is None and os.environ.get("HEYNOX_SILENT") != "1" and session.end_reason != "not addressed":
+        if (sim is None and os.environ.get("HEYNOX_SILENT") != "1" and session.end_reason != "not addressed"
+                and not os.environ.get("HEYNOX_TAPO_ROOM")):  # no Mac mini chimes for a camera room
             cue(END_CUE, 0.3)
         for cmd in session.after_speech:
             log(f"after speech: {cmd}")

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.heynox.tapo-room</string>
+  <key>ProgramArguments</key><array><string>/Users/davidhope/workspace/hey-nox/.venv/bin/python</string><string>-m</string><string>heynox.tapo_room</string><string>--camera</string><string>kitchen</string></array>
+  <key>WorkingDirectory</key><string>/Users/davidhope/workspace/hey-nox</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Standard</string>
+  <key>Nice</key><integer>5</integer>
+  <key>StandardErrorPath</key><string>/Users/davidhope/Library/Logs/hey-nox-tapo.err.log</string>
+  <key>StandardOutPath</key><string>/Users/davidhope/Library/Logs/hey-nox-tapo.out.log</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+</dict></plist>
