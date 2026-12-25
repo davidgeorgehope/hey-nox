@@ -171,18 +171,25 @@ Put a `persona.md` in `~/.config/hey-nox/` to set the personality and household 
 .venv/bin/python -m unittest discover tests
 ```
 
-## Tapo room prototype (kitchen)
+## Tapo rooms (all six Tapo cameras)
 
-`com.heynox.tapo-room` listens for "Hey Nox" on the kitchen Tapo camera microphone.
-It reads the camera audio from the local go2rtc restream (`rtsp://127.0.0.1:8080/kitchen`, PCMA 8 kHz),
-which ffmpeg turns into 24 kHz mono PCM, and reconnects if the stream stalls.
-It runs the same local Vosk wake word and the same speech-to-text check as the USB-mic listener.
+`com.heynox.tapo-room` listens for "Hey Nox" on every Tapo camera microphone: bedroom1, bedroom2, bedroom3, kitchen,
+landing and pool. It runs as one process that loads the Vosk model once and gives each camera its own pair of recognisers
+and its own ffmpeg reader. Each reader pulls that camera audio from the local go2rtc restream (`rtsp://127.0.0.1:8080/<camera>`,
+PCMA 8 kHz) and reconnects if the stream stalls. The lounge camera is a USB webcam with no speaker, so it is not included.
 
-When a wake is confirmed, a short chime plays on the kitchen camera speaker. The transcript then goes to the
-normal conversation (`install/hey-nox --once --heard-stdin`), started with `HEYNOX_TAPO_ROOM=kitchen`.
-That makes replies play on the kitchen camera speaker, and makes follow-up listening use the kitchen camera mic
-(sent over a unix socket). Both use the camera-speakers module from nox-cam, and both respect the house announcement mutes.
-While the chime or a reply is playing, and for 0.8 s after, the camera audio is replaced with silence so Nox does not hear itself.
+When a wake is confirmed, a short chime plays on that camera speaker. The transcript then goes to the normal conversation
+(`install/hey-nox --once --heard-stdin`), started with `HEYNOX_TAPO_ROOM=<camera>`, so the reply plays on that room speaker
+and follow-ups are heard through that room microphone.
 
-Logs: `~/Library/Logs/hey-nox-tapo.log`. Status: `~/.config/hey-nox/tapo-room/kitchen/status.json`.
+Arbitration: confirmed wakes whose candidates started within about 0.6 s of each other compete, and the listener waits up to
+4 s for a competing clip to finish deciding. The room where the wake was loudest (loudest 300 ms of the clip) wins. The other
+rooms are dropped without a chime. While any conversation is running, no other room can start one. While any camera speaker
+plays a chime or reply, plus 0.8 s after, every room hears silence, so a reply in one room cannot wake another.
+
+Bare "Hey Nox": on the camera mic, speech to text sometimes writes a bare "Hey Nox" as "Hey, no." (kitchen, 18:44).
+If the local spotter heard the wake phrase and the transcript is only that near-miss, it is treated as a bare "Hey Nox",
+so Nox answers "Yes?" and listens for the command.
+
+Logs: `~/Library/Logs/hey-nox-tapo.log`. Status: `~/.config/hey-nox/tapo-room/status.json`.
 The plist is `install/com.heynox.tapo-room.plist`. LaunchAgents cannot read `/Volumes/Work` (macOS privacy), so runtime files stay under `~/.config/hey-nox`.
